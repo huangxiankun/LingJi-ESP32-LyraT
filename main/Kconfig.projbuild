@@ -1,0 +1,48 @@
+menu "会议录音转写设备配置"
+
+    config AINOTE_WIFI_SSID
+        string "WiFi SSID"
+        default ""
+        help
+            设备所在会议室的 WiFi 名称。
+
+    config AINOTE_WIFI_PASS
+        string "WiFi 密码"
+        default ""
+
+    config AINOTE_ENABLE_UPLOAD
+        bool "开启录音后自动上传转写"
+        default y
+        help
+            关闭后设备仅本地录音(调试采集链路用)。
+
+    config AINOTE_BASE_URL
+        string "ai-note-data 服务地址"
+        default ""
+        help
+            私有化部署地址, 不带 /ai-note-data 后缀。
+            自签证书需在构建前配置受信任的 PEM。
+
+    config AINOTE_AK
+        string "签名密钥 AK (Basic Auth)"
+        default ""
+
+    config AINOTE_SK
+        string "签名密钥 SK (Basic Auth)"
+        default ""
+
+    config AINOTE_USER_TYPE
+        string "用户标识类型"
+        default "mobile"
+        help
+            mobile / username / email / login / srcId
+
+    config AINOTE_USER_VALUE
+        string "用户标识值 (推荐手机号)"
+        default ""
+
+    config AINOTE_TEMPLATE_CODE
+        string "会议纪要模板编码 (留空用默认模板)"
+        default ""
+
+endmenu
