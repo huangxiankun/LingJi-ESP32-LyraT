@@ -14,6 +14,10 @@
  */
 #include <string.h>
 #include <stdio.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <errno.h>
+#include "upload_queue.h"
 #include <time.h>
 #include <sys/stat.h>
 #include "esp_log.h"
@@ -54,7 +58,6 @@ typedef enum {
     ST_STARTING,
     ST_FAULT,
     ST_RECORDING,
-    ST_UPLOADING,
     ST_SETUP,         /* 配置模式: Web 配置热点运行中 */
 } app_state_t;
 
@@ -77,7 +80,7 @@ static void led_task(void *arg)
     while (1) {
         switch (s_state) {
         case ST_RECORDING:  led_set(true);  vTaskDelay(pdMS_TO_TICKS(500)); break;
-        case ST_UPLOADING:  led_set(true);  vTaskDelay(pdMS_TO_TICKS(120));
+        case ST_IDLE: if (!upload_queue_busy()) { led_set(false); vTaskDelay(pdMS_TO_TICKS(200)); break; }  led_set(true);  vTaskDelay(pdMS_TO_TICKS(120));
                             led_set(false); vTaskDelay(pdMS_TO_TICKS(120)); break;
         case ST_FAULT:      /* 三短闪: 无法录音，可按 REC 重试 */
             for (int i = 0; i < 3; i++) {
@@ -110,8 +113,22 @@ static void session_task(void *arg)
     time_t now = time(NULL);
     struct tm tmv;
     localtime_r(&now, &tmv);
-    char fname[48];
-    strftime(fname, sizeof(fname), "/sdcard/rec_%Y%m%d_%H%M%S.wav", &tmv);
+    char stamp[24], fname[64];
+    strftime(stamp, sizeof(stamp), "%Y%m%d_%H%M%S", &tmv);
+    for (unsigned suffix = 0; ; ++suffix) {
+        if (suffix) snprintf(fname, sizeof(fname), "/sdcard/rec_%s_%u.wav", stamp, suffix);
+        else snprintf(fname, sizeof(fname), "/sdcard/rec_%s.wav", stamp);
+        int fd = open(fname, O_WRONLY | O_CREAT | O_EXCL, 0600);
+        if (fd >= 0) {
+            close(fd);
+            break;
+        }
+        if (errno == EEXIST) continue;
+        ESP_LOGE(TAG, "无法在 SD 卡上创建录音文件");
+        s_state = ST_FAULT;
+        vTaskDelete(NULL);
+        return;
+    }
 
     TickType_t t0 = xTaskGetTickCount();
     esp_err_t err = audio_element_set_uri(s_fatfs_writer, fname);
@@ -165,34 +182,12 @@ static void session_task(void *arg)
         return;
     }
 
-    const app_cfg_t *rc = app_cfg_get();
-    bool can_upload = rc->upload_enable && rc->ak[0] && rc->user_value[0];
-
-    if (!can_upload) {
-        if (rc->upload_enable) {
-            ESP_LOGW(TAG, "未配置 AK/归属人手机号, 仅本地保存: %s", fname);
-        } else {
-            ESP_LOGW(TAG, "自动上传已关闭, 仅本地保存: %s", fname);
+    if (upload_queue_enabled()) {
+        if (!upload_queue_add(fname, now, duration_sec)) {
+            ESP_LOGE(TAG, "无法登记待传任务，录音保留在 SD 卡");
         }
-        s_state = ST_IDLE;
-        vTaskDelete(NULL);
-        return;
-    }
-
-    s_state = ST_UPLOADING;
-    ESP_LOGI(TAG, "开始上传: %s (%u 秒)", fname, (unsigned)duration_sec);
-
-    {
-    ainote_session_t sess;
-    esp_err_t err = ainote_upload_and_transcribe(fname, "会议录音",
-                                                 duration_sec, &sess);
-    if (err == ESP_OK && sess.ok) {
-        ESP_LOGI(TAG, "全链路完成: nid=%s 转写完成, 去聆记查看纪要", sess.nid);
-    } else if (err == ESP_ERR_TIMEOUT) {
-        ESP_LOGW(TAG, "上传成功但转写未在 30 分钟内完成, nid=%s 稍后查看", sess.nid);
     } else {
-        ESP_LOGE(TAG, "上传/转写失败(%s), 录音保留在 SD 卡可重试", esp_err_to_name(err));
-    }
+        ESP_LOGI(TAG, "仅本地保存: %s", fname);
     }
     s_state = ST_IDLE;
     vTaskDelete(NULL);
@@ -216,8 +211,8 @@ static void button_task(void *arg)
                     ESP_LOGI(TAG, "[REC] 开始录音...");
                     xSemaphoreTake(s_stop_sem, 0);
                     s_state = ST_STARTING;
-                    /* 48KB 栈: 上传含 TLS 握手 + 8KB 响应缓冲 */
-                    if (xTaskCreate(session_task, "session", 48 * 1024, NULL, 4, NULL) != pdPASS) {
+                    /* 录音任务仅负责写卡和登记待传文件 */
+                    if (xTaskCreate(session_task, "session", 6 * 1024, NULL, 4, NULL) != pdPASS) {
                         ESP_LOGE(TAG, "录音任务创建失败");
                         s_state = ST_FAULT;
                     }
@@ -297,12 +292,11 @@ void app_main(void)
     const app_cfg_t *cfg = app_cfg_get();
 
 #if CONFIG_AINOTE_ENABLE_UPLOAD
-    /* WiFi: 未配置/连不上时自动进配置模式(手机可直接配网) */
+    /* WiFi: 首次配网进入热点，已配置设备可离线录音(手机可直接配网) */
     if (app_cfg_wifi_ready()) {
         esp_err_t err = wifi_sta_start(cfg->wifi_ssid, cfg->wifi_pass, 20000);
         if (err != ESP_OK) {
-            ESP_LOGW(TAG, "WiFi 连接失败, 自动进入配置模式");
-            s_state = ST_SETUP;
+            ESP_LOGW(TAG, "WiFi 暂不可用，进入离线录音待机");
         } else {
             /* SNTP 对时: 否则文件名日期与聆记 recordTime 时间戳全是 1970 */
             esp_sntp_config_t sntp_cfg = ESP_NETIF_SNTP_DEFAULT_CONFIG("ntp.aliyun.com");
@@ -367,6 +361,11 @@ void app_main(void)
              info.sample_rates, info.bits, info.channels);
     audio_element_setinfo(s_fatfs_writer, &info);
 
+#if CONFIG_AINOTE_ENABLE_UPLOAD
+    if (s_sd_ok && upload_queue_enabled() && !upload_queue_start()) {
+        ESP_LOGE(TAG, "上传任务未启动，待传文件保留在 SD 卡");
+    }
+#endif
     xTaskCreate(led_task,    "led",    2 * 1024, NULL, 2, NULL);
     xTaskCreate(button_task, "btn",    4 * 1024, NULL, 10, NULL);
 

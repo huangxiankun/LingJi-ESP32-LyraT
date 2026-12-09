@@ -14,6 +14,7 @@
  * 注意: 所有接口 URL 前缀 = {base_url}/ai-note-data
  */
 #pragma once
+#include <time.h>
 
 #include <stdint.h>
 #include <stdbool.h>
@@ -55,22 +56,15 @@ typedef struct {
     char aone_id[64];
     char upload_id[128];
     char etag[64];
-    int  final_status;      /* 聆记状态: 3=转写完成 */
-    bool ok;
 } ainote_session_t;
 
 /** 注入服务配置 */
 void ainote_set_cfg(const ainote_cfg_t *cfg);
 
-/**
- * 一站式: 录音文件 -> 创建聆记 -> 上传 -> 通知转写 -> 轮询结果
- * @param wav_path    SD 卡上的录音文件路径
- * @param title       聆记标题
- * @param duration_s  录音时长(秒)
- * @param out         会话结果(含 nid, 最终状态)
- */
-esp_err_t ainote_upload_and_transcribe(const char *wav_path, const char *title,
-                                       uint32_t duration_s, ainote_session_t *out);
+esp_err_t ainote_create_recording(time_t recorded_at, ainote_session_t *out);
+esp_err_t ainote_upload_recording(const char *path, uint32_t duration, ainote_session_t *session);
+esp_err_t ainote_notify_recording(ainote_session_t *session);
+esp_err_t ainote_query_recording(const char *nid, long *status);
 
 #ifdef __cplusplus
 }

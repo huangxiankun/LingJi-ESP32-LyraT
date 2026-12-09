@@ -42,6 +42,7 @@ static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         ESP_LOGI(TAG, "已关联到 AP (二层连接成功), 等待 DHCP 分配 IP...");
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
         wifi_event_sta_disconnected_t *d = (wifi_event_sta_disconnected_t *)data;
+        xEventGroupClearBits(s_eg, WIFI_CONNECTED_BIT);
         s_last_reason = d->reason;
         ESP_LOGW(TAG, "断开 reason=%d %s, 自动重连...", d->reason, reason_str(d->reason));
         esp_wifi_connect();
@@ -75,19 +76,16 @@ static void scan_and_log(const char *target)
     bool found = false;
     ESP_LOGI(TAG, "扫描到 %u 个 AP:", (unsigned)num);
     for (int i = 0; i < cnt; i++) {
-        bool hit = (strcmp((char *)recs[i].ssid, target) == 0);
-        if (hit) {
+        if (strcmp((char *)recs[i].ssid, target) == 0) {
             found = true;
+            ESP_LOGI(TAG, "目标 AP 可见 ch=%d rssi=%d auth=%d",
+                     recs[i].primary, recs[i].rssi, recs[i].authmode);
+            break;
         }
-        ESP_LOGI(TAG, "  \"%s\" ch=%d rssi=%d auth=%d%s",
-                 recs[i].ssid, recs[i].primary, recs[i].rssi, recs[i].authmode,
-                 hit ? "   <== 目标" : "");
     }
     free(recs);
     if (!found) {
-        ESP_LOGE(TAG, "2.4GHz 扫描未发现目标 SSID \"%s\" ! 检查: 是否5G-only/隐藏/名称不同", target);
-    } else {
-        ESP_LOGI(TAG, "目标 SSID 可见, auth 码: 0=OPEN 3=WPA2 4=WPA/WPA2 6=WPA3 7=WPA2/WPA3");
+        ESP_LOGW(TAG, "扫描结果未发现目标 AP");
     }
 }
 
@@ -132,7 +130,7 @@ esp_err_t wifi_sta_start(const char *ssid, const char *password, uint32_t timeou
     /* 先扫描, 确认目标 SSID 在 2.4GHz 的真实状态 (信道/信号/加密) */
     scan_and_log(ssid);
 
-    ESP_LOGI(TAG, "连接 WiFi: %s ...", ssid);
+    ESP_LOGI(TAG, "连接已配置的 WiFi");
     esp_wifi_connect();
 
     EventBits_t bits = xEventGroupWaitBits(s_eg, WIFI_CONNECTED_BIT,
@@ -143,4 +141,9 @@ esp_err_t wifi_sta_start(const char *ssid, const char *password, uint32_t timeou
         return ESP_ERR_TIMEOUT;
     }
     return ESP_OK;
+}
+
+bool wifi_sta_connected(void)
+{
+    return s_eg && (xEventGroupGetBits(s_eg) & WIFI_CONNECTED_BIT);
 }

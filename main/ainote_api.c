@@ -137,15 +137,15 @@ static esp_err_t http_req(esp_http_client_method_t method, const char *url,
     if (err == ESP_OK) {
         if (out_etag) strlcpy(out_etag, ctx.etag, 80);
         if (status >= 200 && status < 300 && ctx.body_len > 0) {
-            ESP_LOGD(TAG, "[%d] %s -> %s", status, url, out_resp);
+            ESP_LOGD(TAG, "HTTP %d", status);
             esp_http_client_cleanup(c);
             return ESP_OK;
         }
-        ESP_LOGE(TAG, "[%d] %s -> %.*s", status, url, ctx.body_len, ctx.body);
+        ESP_LOGE(TAG, "HTTP %d", status);
         esp_http_client_cleanup(c);
         return ESP_ERR_INVALID_RESPONSE;      /* 业务错误码已在响应体里, 由调用方解析 */
     }
-    ESP_LOGE(TAG, "HTTP err %s url=%s", esp_err_to_name(err), url);
+    ESP_LOGE(TAG, "HTTP err %s", esp_err_to_name(err));
     esp_http_client_cleanup(c);
     return err;
 }
@@ -199,7 +199,6 @@ static void office_sign(const char *aone_id, const char *nid, const char *file_m
         esp_rom_md5_final(d, &md);
     }
     md5_hex(d, out);
-    ESP_LOGI(TAG, "x-office-sign src='%s' -> %s", src, out);
 }
 
 /** 流式计算文件 MD5 (8KB 分块, 兼容无 PSRAM 小堆设备) */
@@ -232,14 +231,12 @@ static esp_err_t check_code(const char *resp)
 {
     char code[16];
     if (!mj_get_string(resp, "code", code, sizeof(code))) {
-        ESP_LOGE(TAG, "响应无 code 字段: %.120s", resp);
+        ESP_LOGE(TAG, "响应无 code 字段");
         return ESP_ERR_INVALID_RESPONSE;
     }
     if (strcmp(code, "200") == 0) return ESP_OK;
 
-    char msg[96];
-    if (!mj_get_string(resp, "errorMessage", msg, sizeof(msg))) msg[0] = 0;
-    ESP_LOGE(TAG, "业务 code=%s msg=%s", code, msg);
+    ESP_LOGE(TAG, "服务返回业务错误");
     return ESP_ERR_INVALID_RESPONSE;
 }
 
@@ -275,7 +272,7 @@ static esp_err_t get_token(char *token, size_t cap)
                         TAG, "getTokenC");
 
     if (!mj_get_string(resp, "tokenC", s_token, sizeof(s_token))) {
-        ESP_LOGE(TAG, "tokenC 解析失败: %.200s", resp);
+        ESP_LOGE(TAG, "tokenC 解析失败");
         return ESP_FAIL;
     }
     strlcpy(token, s_token, cap);
@@ -351,15 +348,14 @@ static esp_err_t create_note(const char *token, const char *title, long long rec
                         TAG, "create");
 
     if (!mj_get_string(resp, "nid", nid, nid_cap) || !nid[0]) {
-        ESP_LOGE(TAG, "nid 缺失: %.200s", resp);
+        ESP_LOGE(TAG, "nid 缺失");
         return ESP_FAIL;
     }
     /* 实测部分部署 create 不回 aoneId(null), 允许为空, 由调用方从 tokenC 解 */
     if (!mj_get_string(resp, "aoneId", aone_id, aone_cap)) {
         aone_id[0] = 0;
     }
-    ESP_LOGI(TAG, "聆记创建成功 nid=%s aoneId=%s", nid,
-             aone_id[0] ? aone_id : "(未返回,从tokenC解)");
+    ESP_LOGI(TAG, "聆记创建成功 nid=%s", nid);
     return ESP_OK;
 }
 
@@ -480,12 +476,15 @@ static esp_err_t put_presigned_stream(const char *url, FILE *f, size_t len,
 
 void ainote_set_cfg(const ainote_cfg_t *cfg)
 {
+    /* IDF DEBUG/VERBOSE 将请求头写入串口，包括 Authorization。 */
+    esp_log_level_set("HTTP_CLIENT", ESP_LOG_NONE);
+    esp_log_level_set("HTTP_HEADER", ESP_LOG_NONE);
+    esp_log_level_set("HTTP_AUTH", ESP_LOG_NONE);
     memcpy(&s_cfg, cfg, sizeof(s_cfg));
     s_token[0] = 0;    /* 换配置则清 token */
 }
 
-esp_err_t ainote_upload_and_transcribe(const char *wav_path, const char *title,
-                                       uint32_t duration_s, ainote_session_t *out)
+esp_err_t ainote_create_recording(time_t wall, ainote_session_t *out)
 {
     memset(out, 0, sizeof(*out));
     ESP_RETURN_ON_FALSE(s_cfg.base_url[0] && s_cfg.ak[0], ESP_ERR_INVALID_STATE,
@@ -495,9 +494,8 @@ esp_err_t ainote_upload_and_transcribe(const char *wav_path, const char *title,
     ESP_RETURN_ON_ERROR(get_token(token, sizeof(token)), TAG, "tokenC");
 
     /* 1. 创建聆记 (recordTime 用真实 Unix 毫秒时间戳; 未对时则省略) */
-    time_t wall = time(NULL);
     long long rec_time_ms = (wall > 1600000000) ? (long long)wall * 1000 : 0;
-    ESP_RETURN_ON_ERROR(create_note(token, title, rec_time_ms,
+    ESP_RETURN_ON_ERROR(create_note(token, "会议录音", rec_time_ms,
                                     out->nid, sizeof(out->nid),
                                     out->aone_id, sizeof(out->aone_id)), TAG, "create");
 
@@ -507,9 +505,13 @@ esp_err_t ainote_upload_and_transcribe(const char *wav_path, const char *title,
             ESP_LOGE(TAG, "tokenC payload 无 id 字段, 无法计算 x-office-sign");
             return ESP_FAIL;
         }
-        ESP_LOGI(TAG, "aoneId 从 tokenC 解出: %s", out->aone_id);
     }
 
+    return ESP_OK;
+}
+
+esp_err_t ainote_upload_recording(const char *wav_path, uint32_t duration_s, ainote_session_t *out)
+{
     /* 2. 文件元数据 */
     struct stat st;
     ESP_RETURN_ON_FALSE(stat(wav_path, &st) == 0, ESP_FAIL, TAG, "stat %s", wav_path);
@@ -525,7 +527,7 @@ esp_err_t ainote_upload_and_transcribe(const char *wav_path, const char *title,
     office_sign(out->aone_id, out->nid, wav_md5, fsize, (long)duration_s, ftype, sign);
 
     char auth[2200], url[512], body[1024], resp[HTTP_BUF_SZ];
-    snprintf(auth, sizeof(auth), "Bearer %s", token);
+    ESP_RETURN_ON_ERROR(fresh_auth(auth, sizeof(auth)), TAG, "上传鉴权");
 
     if (fsize < AINOTE_SIMPLE_UPLOAD_LIMIT) {
         /* ---- 简单上传 (<5MB) ---- */
@@ -549,7 +551,7 @@ esp_err_t ainote_upload_and_transcribe(const char *wav_path, const char *title,
             !mj_get_string(resp, "uploadId", out->upload_id, sizeof(out->upload_id)) ||
             !out->upload_id[0]) {
             free(up);
-            ESP_LOGE(TAG, "uploadUrl/uploadId 缺失: %.120s", resp);
+            ESP_LOGE(TAG, "uploadUrl/uploadId 缺失");
             return ESP_FAIL;
         }
 
@@ -567,7 +569,7 @@ esp_err_t ainote_upload_and_transcribe(const char *wav_path, const char *title,
             free(up);
             ESP_RETURN_ON_ERROR(ret, TAG, "简单上传 PUT");
         }
-        ESP_LOGI(TAG, "简单上传完成 etag=%s", out->etag);
+        ESP_LOGI(TAG, "简单上传完成");
     } else {
         /* ---- 分片上传 (>=5MB) ---- */
         if (fresh_auth(auth, sizeof(auth)) != ESP_OK) {
@@ -586,12 +588,12 @@ esp_err_t ainote_upload_and_transcribe(const char *wav_path, const char *title,
         ESP_RETURN_ON_ERROR(check_code(resp), TAG, "initiate 业务错误(100703=签名错)");
 
         if (!mj_get_string(resp, "uploadId", out->upload_id, sizeof(out->upload_id))) {
-            ESP_LOGE(TAG, "uploadId 缺失: %.120s", resp);
+            ESP_LOGE(TAG, "uploadId 缺失");
             return ESP_FAIL;
         }
         long total_l = 0;
         if (!mj_get_int(resp, "totalChunks", &total_l) || total_l <= 0 || total_l > 4096) {
-            ESP_LOGE(TAG, "totalChunks 异常: %.120s", resp);
+            ESP_LOGE(TAG, "totalChunks 异常");
             return ESP_FAIL;
         }
         int total = (int)total_l;
@@ -667,8 +669,7 @@ esp_err_t ainote_upload_and_transcribe(const char *wav_path, const char *title,
                             mj_get_string(uobj, "eTag", ue, sizeof(ue))) {
                             json_unescape(ue);
                             if (strcmp(ue, etags[pn - 1]) != 0) {
-                                ESP_LOGW(TAG, "分片%ld eTag 与本地截获不一致: 本地=%s 服务端=%s, 采用服务端值",
-                                         pn, etags[pn - 1], ue);
+                                ESP_LOGW(TAG, "分片%ld 采用服务端登记的 eTag", pn);
                                 strlcpy(etags[pn - 1], ue, 64);
                             }
                             matched++;
@@ -679,7 +680,7 @@ esp_err_t ainote_upload_and_transcribe(const char *wav_path, const char *title,
                         ESP_LOGE(TAG, "服务端分片登记不全(%d/%d)!", matched, total);
                     }
                 } else {
-                    ESP_LOGW(TAG, "uploaded 响应无 uploadedParts: %.200s", resp);
+                    ESP_LOGW(TAG, "uploaded 响应无 uploadedParts");
                 }
             } else {
                 ESP_LOGW(TAG, "uploaded 对账查询失败, 用本地截获的 eTag 继续");
@@ -733,13 +734,19 @@ esp_err_t ainote_upload_and_transcribe(const char *wav_path, const char *title,
         free(ebody);
         ESP_RETURN_ON_ERROR(cret, TAG, "complete 业务错误");
         if (!mj_get_string(resp, "eTag", out->etag, sizeof(out->etag)) || !out->etag[0]) {
-            ESP_LOGE(TAG, "complete 未返回 eTag: %.120s", resp);
+            ESP_LOGE(TAG, "complete 未返回 eTag");
             return ESP_FAIL;
         }
         json_unescape(out->etag);   /* 若服务器返回 \"abc\" 形式, 还原为 "abc" */
-        ESP_LOGI(TAG, "分片合并完成 etag=%s", out->etag);
+        ESP_LOGI(TAG, "分片合并完成");
     }
 
+    return ESP_OK;
+}
+
+esp_err_t ainote_notify_recording(ainote_session_t *out)
+{
+    char auth[2200], url[512], body[1024], resp[HTTP_BUF_SZ] = {0};
     /* 3. 通知转写 (eTag 兼容"带引号"与"去引号"两种服务端约定, 300012 时自动换)
      *    eTag 原始值来自 HTTP 响应头, 形如 "abc123" (含双引号),
      *    塞进 JSON 前必须转义, 否则生成非法 JSON */
@@ -756,18 +763,17 @@ esp_err_t ainote_upload_and_transcribe(const char *wav_path, const char *title,
     }
 
     /* statusNotify 前 token 可能已过期(长录音+慢上传): 刷新 */
-    if (fresh_auth(auth, sizeof(auth)) != ESP_OK) {
-        ESP_LOGW(TAG, "token 刷新失败, 用现有头继续");
-    }
+    ESP_RETURN_ON_ERROR(fresh_auth(auth, sizeof(auth)), TAG, "通知鉴权");
     const char *hdrs4[] = { "Authorization", auth, NULL };
     esp_err_t nret = ESP_FAIL;
     for (int variant = 0; variant < 2; variant++) {
         const char *et = (variant == 0) ? etag_esc : etag_plain;
         snprintf(body, sizeof(body),
-                 "{\"nid\":\"%s\",\"uploadId\":\"%s\",\"eTag\":\"%s\"%s%s}",
+                 "{\"nid\":\"%s\",\"uploadId\":\"%s\",\"eTag\":\"%s\"%s%s%s}",
                  out->nid, out->upload_id, et,
                  s_cfg.template_code[0] ? ",\"templateCode\":\"" : "",
-                 s_cfg.template_code[0] ? s_cfg.template_code : "");
+                 s_cfg.template_code[0] ? s_cfg.template_code : "",
+                 s_cfg.template_code[0] ? "\"" : "");
         nret = http_req(HTTP_METHOD_POST, url, hdrs4, body, false, resp, NULL);
         if (nret == ESP_OK) {
             nret = check_code(resp);
@@ -779,39 +785,17 @@ esp_err_t ainote_upload_and_transcribe(const char *wav_path, const char *title,
     ESP_RETURN_ON_ERROR(nret, TAG, "statusNotify 被拒");
     ESP_LOGI(TAG, "转写已触发, 轮询状态...");
 
-    /* 4. 轮询转写结果 (10s 间隔, 最多 30 分钟)
-     *    注意: tokenC 仅 5 分钟有效, 每轮必须重新取(内部有 240s 缓存, 过期自动刷新),
-     *    否则 5 分钟后全是 401, 转写完成也会被误判成超时 */
+    return ESP_OK;
+}
+
+esp_err_t ainote_query_recording(const char *nid, long *status)
+{
+    char auth[2200], url[512], body[128], resp[HTTP_BUF_SZ];
+    ESP_RETURN_ON_ERROR(fresh_auth(auth, sizeof(auth)), TAG, "查询鉴权");
     snprintf(url, sizeof(url), "%s/ai-note-data%s", s_cfg.base_url, AINOTE_PATH_DETAIL);
-    snprintf(body, sizeof(body), "{\"nid\":\"%s\"}", out->nid);
-    for (int i = 0; i < 180; i++) {
-        vTaskDelay(pdMS_TO_TICKS(10000));
-        char tok2[2048], auth2[2200];
-        if (get_token(tok2, sizeof(tok2)) != ESP_OK) {
-            continue;
-        }
-        snprintf(auth2, sizeof(auth2), "Bearer %s", tok2);
-        const char *hdrs_poll[] = { "Authorization", auth2, NULL };
-        if (http_req(HTTP_METHOD_POST, url, hdrs_poll, body, false, resp, NULL) != ESP_OK) {
-            continue;
-        }
-        long stt_l = -1, errc = 0;
-        mj_get_int(resp, "status", &stt_l);
-        mj_get_int(resp, "errorCode", &errc);
-        int stt = (int)stt_l;
-        if (stt == 3) { out->final_status = 3; out->ok = true; ESP_LOGI(TAG, "转写完成!"); return ESP_OK; }
-        if (stt == 4 || stt == 5) {
-            out->final_status = stt;
-            if (errc == 1002) {
-                ESP_LOGE(TAG, "转写失败: 权益耗尽(errorCode=1002), 需升级资源包");
-            } else {
-                ESP_LOGE(TAG, "转写失败(status=%d errorCode=%ld)", stt, errc);
-            }
-            return ESP_FAIL;
-        }
-        if (i % 6 == 0) ESP_LOGI(TAG, "转写中... status=%d (%dmin)", stt, i / 6);
-    }
-    ESP_LOGW(TAG, "轮询超时(30min), 转写仍在后台进行, nid=%s 可稍后查询", out->nid);
-    out->final_status = 2;
-    return ESP_ERR_TIMEOUT;
+    snprintf(body, sizeof(body), "{\"nid\":\"%s\"}", nid);
+    const char *headers[] = { "Authorization", auth, NULL };
+    ESP_RETURN_ON_ERROR(http_req(HTTP_METHOD_POST, url, headers, body, false, resp, NULL), TAG, "查询转写");
+    ESP_RETURN_ON_ERROR(check_code(resp), TAG, "转写状态");
+    return mj_get_int(resp, "status", status) ? ESP_OK : ESP_ERR_INVALID_RESPONSE;
 }

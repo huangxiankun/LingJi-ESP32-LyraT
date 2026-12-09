@@ -60,7 +60,7 @@ const app_cfg_t *app_cfg_get(void)
     }
     s_loaded = true;
     ESP_LOGI(TAG, "配置已载入 (WiFi=%s, 上传=%s)",
-             s_cfg.wifi_ssid[0] ? s_cfg.wifi_ssid : "(未设置)",
+             s_cfg.wifi_ssid[0] ? "已设置" : "未设置",
              s_cfg.upload_enable ? "开" : "关");
     return &s_cfg;
 }
