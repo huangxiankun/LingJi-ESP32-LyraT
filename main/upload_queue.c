@@ -31,7 +31,7 @@ bool upload_queue_enabled(void)
 {
 #if CONFIG_AINOTE_ENABLE_UPLOAD
     const app_cfg_t *cfg = app_cfg_get();
-    return cfg->base_url[0] && cfg->ak[0] && cfg->sk[0] && cfg->user_value[0];
+    return cfg->upload_enable && cfg->base_url[0] && cfg->ak[0] && cfg->sk[0] && cfg->user_value[0];
 #else
     return false;
 #endif
@@ -139,7 +139,7 @@ static void process_job(const char *wav, const char *path)
 static void upload_task(void *arg)
 {
     for (;;) {
-        DIR *dir = wifi_sta_connected() ? opendir("/sdcard") : NULL;
+        DIR *dir = upload_queue_enabled() && wifi_sta_connected() ? opendir("/sdcard") : NULL;
         if (dir) {
             struct dirent *entry;
             while ((entry = readdir(dir)) != NULL) {

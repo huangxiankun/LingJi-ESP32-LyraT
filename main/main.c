@@ -102,7 +102,8 @@ static void led_task(void *arg)
 /* ---------- 配置模式任务包装 ---------- */
 static void portal_task(void *arg)
 {
-    config_portal_start();   /* 阻塞直到保存后 esp_restart() */
+    config_portal_start();
+    s_state = ST_IDLE;
     vTaskDelete(NULL);
 }
 
@@ -232,7 +233,12 @@ static void button_task(void *arg)
             if (s_state == ST_IDLE || s_state == ST_FAULT) {
                 ESP_LOGW(TAG, "[MODE] 进入配置模式 (手机/电脑连 MeetingRec 热点)");
                 s_state = ST_SETUP;
-                xTaskCreate(portal_task, "portal", 24 * 1024, NULL, 5, NULL);
+                if (xTaskCreate(portal_task, "portal", 24 * 1024, NULL, 5, NULL) != pdPASS) {
+                    s_state = ST_IDLE;
+                    ESP_LOGE(TAG, "配置任务启动失败");
+                }
+            } else if (s_state == ST_SETUP) {
+                config_portal_stop();
             } else {
                 ESP_LOGW(TAG, "[MODE] 设备忙碌中(录音/上传), 结束后再按");
             }
@@ -360,7 +366,7 @@ void app_main(void)
     audio_element_setinfo(s_fatfs_writer, &info);
 
 #if CONFIG_AINOTE_ENABLE_UPLOAD
-    if (s_sd_ok && upload_queue_enabled() && !upload_queue_start()) {
+    if (s_sd_ok && !upload_queue_start()) {
         ESP_LOGE(TAG, "上传任务未启动，待传文件保留在 SD 卡");
     }
 #endif

@@ -20,3 +20,5 @@ esp_err_t wifi_sta_start(const char *ssid, const char *password, uint32_t timeou
 #ifdef __cplusplus
 }
 #endif
+
+void wifi_sta_resume_reconnect(void);

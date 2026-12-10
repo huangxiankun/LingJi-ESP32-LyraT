@@ -71,7 +71,7 @@ idf.py build
 idf.py size
 ```
 
-在「会议录音转写设备配置」中保持 `AINOTE_ENABLE_UPLOAD=y`，设备会自动上传录音。Wi-Fi、服务地址、AK/SK 和归属账号默认留空，首次上电后通过设备配网页填写。tokenC 在运行时获取。
+在「会议录音转写设备配置」中保持 `AINOTE_ENABLE_UPLOAD=y`，设备默认自动上传录音，网页可切换开启或关闭。关闭时新录音仍登记为待传任务，重新开启后补传。Wi-Fi、服务地址、AK/SK 和归属账号默认留空，首次上电后通过设备配网页填写。tokenC 在运行时获取。
 
 使用 HTTPS 上传前，请在本地创建 `main/ainote_cert_local.h`，用 C 字符串常量 `static const char AINOTE_SERVER_CERT_PEM[]` 保存部署方提供的受信任 PEM 证书（包含起止行和换行），然后重新构建。该头文件、设备配置和构建产物已加入 Git 忽略清单。
 
@@ -81,7 +81,7 @@ idf.py size
 | Flash | DIO、40 MHz、4 MB |
 | 分区 | [partitions.csv](partitions.csv)，factory 起始 `0x10000`，大小 `0x200000` |
 | FreeRTOS / FATFS | 1000 Hz tick，启用向后兼容；长文件名使用堆，最大 255 字符 |
-| 用户标识类型 | `CONFIG_AINOTE_USER_TYPE` 应与现场账号类型一致。工程现有配置为 `username`；若以手机号标识，应选 `mobile` 并填写对应号码。网页只填写标识值。 |
+| 用户标识类型 | `CONFIG_AINOTE_USER_TYPE` 应与现场账号类型一致。可在配网页选择手机号、用户名、邮箱、登录账号或来源用户 ID，并填写对应标识值。 |
 
 配置细节见 [sdkconfig.defaults](sdkconfig.defaults) 和 [main/Kconfig.projbuild](main/Kconfig.projbuild)。构建结束应能找到以下文件：
 
@@ -104,9 +104,9 @@ idf.py -p "$PORT" flash monitor
 
 ## 4. 首次配网
 
-1. 上电后，首次未配置 Wi-Fi 时会启动配网热点。已配置的设备即使暂时连不上 Wi-Fi，也会进入录音待机。可在待机时短按 **MODE** 进入。以当前 [按键实现](main/main.c) 为准，旧版页面底部可能显示不同的按键提示。
+1. 上电后，首次未配置 Wi-Fi 时会启动配网热点。已配置的设备即使暂时连不上 Wi-Fi，也会进入录音待机。可在待机时短按 **MODE** 进入，再按一次退出热点并恢复已保存的网络。以当前 [按键实现](main/main.c) 为准，旧版页面底部可能显示不同的按键提示。
 2. 手机连接 `MeetingRec-XXXX`，浏览器打开 `http://192.168.4.1`。填写会议室 Wi-Fi、服务根地址（例如 `https://lingji.example.internal`，不要追加 `/ai-note-data`）、AK/SK、归属用户。模板编码可留空。
-3. 选择是否在转写成功后删除本地录音，保存，等待设备重启。网页写入 NVS；已有值优先于编译默认值。页面把归属字段标成“手机号”，实际传给服务端的类型取决于上一节的 `AINOTE_USER_TYPE`。
+3. 选择是否在转写成功后删除本地录音，保存，等待设备重启。网页写入 NVS；已有值优先于编译默认值。用户类型可选择 mobile、username、email、login 或 srcId，归属账号提示随类型更新。
 4. 检查串口。预期可见 `录音参数: 16000 Hz / 16 bit / 2 声道` 和 `就绪: 按 REC 键开始/结束 (录音到 SD)`。若 SD 挂载失败，先断电检查卡并重启。隔离网络还应检查校时：当前固件连接 Wi-Fi 后向 `ntp.aliyun.com` 请求时间，超时后录音文件的日期可能不准。
 
 **部署边界。** 配置热点开放，业务和对象存储请求均配置 PEM 信任材料，但跳过主机名匹配。正式部署前需收紧配置入口、确认凭证保管方式，并为业务和存储域名配置匹配的证书校验。

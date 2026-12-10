@@ -15,6 +15,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
 #include "wifi_sta.h"
+#include "app_config.h"
 
 static const char *TAG = "wifi";
 static EventGroupHandle_t s_eg;
@@ -151,4 +152,11 @@ esp_err_t wifi_sta_start(const char *ssid, const char *password, uint32_t timeou
 bool wifi_sta_connected(void)
 {
     return s_eg && (xEventGroupGetBits(s_eg) & WIFI_CONNECTED_BIT);
+}
+
+
+void wifi_sta_resume_reconnect(void)
+{
+    reconnect_enabled = app_cfg_wifi_ready();
+    if (reconnect_enabled) esp_wifi_connect();
 }

@@ -61,7 +61,6 @@ const app_cfg_t *app_cfg_get(void)
         s_cfg.delete_after_success = delete_after != 0;
         nvs_close(h);
     }
-    s_cfg.upload_enable = true;
     s_loaded = true;
     ESP_LOGI(TAG, "配置已载入 (WiFi=%s, 上传=%s)",
              s_cfg.wifi_ssid[0] ? "已设置" : "未设置",

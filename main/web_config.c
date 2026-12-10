@@ -7,9 +7,11 @@
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdatomic.h>
 #include "esp_log.h"
 #include "cJSON.h"
 #include "esp_wifi.h"
+#include "esp_wifi_default.h"
 #include "esp_vfs_fat.h"
 #include "esp_netif.h"
 #include "esp_system.h"
@@ -19,6 +21,10 @@
 #include "freertos/task.h"
 #include "app_config.h"
 #include "wifi_sta.h"
+
+static atomic_bool stop_requested;
+
+void config_portal_stop(void) { stop_requested = true; }
 
 static const char *TAG = "portal";
 
@@ -37,6 +43,10 @@ static const char PAGE_INDEX[] =
 "label{display:block;font-size:13px;color:#374151;margin:10px 0 4px}"
 "input[type=text],input[type=password],select{width:100%;padding:10px 12px;"
 "border:1px solid #d1d5db;border-radius:8px;font-size:15px}"
+".toggle{display:flex;justify-content:space-between;align-items:center;gap:12px;margin:14px 0}"
+".toggle input{appearance:none;width:46px;height:26px;border-radius:15px;background:#9ca3af;position:relative;flex-shrink:0}"
+".toggle input:checked{background:#2563eb}.toggle input:before{content:'';position:absolute;width:20px;height:20px;top:3px;left:3px;border-radius:50%;background:white;transition:transform .15s}"
+".toggle input:checked:before{transform:translateX(20px)}.toggle input:focus-visible{outline:2px solid #1d4ed8;outline-offset:3px}"
 "input:focus{outline:none;border-color:#2563eb}"
 ".row{display:flex;align-items:center;gap:8px;margin-top:12px}"
 "button{background:#2563eb;color:#fff;border:none;border-radius:8px;"
@@ -66,10 +76,15 @@ static const char PAGE_INDEX[] =
 "<label>服务地址</label><input id='url' type='text' maxlength='120' placeholder='https://192.168.x.x'>"
 "<label>AK（访问密钥）</label><input id='ak' type='text' maxlength='120'>"
 "<label>SK（签名密钥）</label><input id='sk' type='password' maxlength='120' placeholder='留空表示不修改'>"
-"<label>纪要归属人手机号</label><input id='uval' type='text' maxlength='32' placeholder='转写结果归这个账号'>"
+"<label for='utype'>用户类型</label><select id='utype' onchange='updateUserType()'>"
+"<option value='mobile'>手机号（mobile）</option><option value='username'>用户名（username）</option>"
+"<option value='email'>邮箱（email）</option><option value='login'>登录账号（login）</option>"
+"<option value='srcId'>来源用户 ID（srcId）</option></select>"
+"<label id='owner_label' for='uval'>归属账号</label><input id='uval' type='text' maxlength='63' placeholder='转写结果归这个账号'>"
 "<label>纪要模板</label><input id='tmpl' type='text' maxlength='63' placeholder='留空用默认模板'>"
-"<div class='row'><input type='checkbox' id='delete_done' style='width:18px;height:18px'>"
-"<label for='delete_done' style='margin:0'>转写成功后删除 SD 卡上的录音</label></div></div>"
+"<label class='toggle'><span>自动上传录音</span><input type='checkbox' role='switch' id='upload' checked></label>"
+"<p class='hint'>关闭后暂停上传，录音仍保存为待传任务，重新开启后自动补传。</p>"
+"<label class='toggle'><span>转写成功后删除 SD 卡录音</span><input type='checkbox' role='switch' id='delete_done'></label></div>"
 
 "<div class='card'><div class='row' style='margin:0'>"
 "<button onclick='save()'>💾 保存并重启</button></div>"
@@ -78,7 +93,7 @@ static const char PAGE_INDEX[] =
 "</div>"
 
 "<script>"
-"const $=i=>document.getElementById(i);let savedWifi='';"
+"const $=i=>document.getElementById(i);let savedWifi='',savedUserType='',savedOwner='';"
 "function chooseWifi(){const v=$('wifi_list').value;$('ssid').hidden=$('wifi_list').selectedIndex!==$('wifi_list').options.length-1;"
 "if($('wifi_list').selectedIndex!==$('wifi_list').options.length-1)$('ssid').value=v;}"
 "async function scanWifi(){"
@@ -96,26 +111,32 @@ static const char PAGE_INDEX[] =
 "list.value=selected||'manual';chooseWifi();$('scan_status').textContent='扫描失败，请刷新重试或手动输入';"
 "}finally{$('scan').disabled=false;}}"
 
+"const userTypes={mobile:'手机号',username:'用户名',email:'邮箱',login:'登录账号',srcId:'来源用户 ID'};"
+"function updateUserType(){const type=$('utype').value;const same=type===savedUserType;"
+"$('owner_label').textContent='纪要归属'+(userTypes[type]||'账号');"
+"$('uval').placeholder=same&&savedOwner?'已设置 '+savedOwner+'，留空不修改':'请输入'+(userTypes[type]||'账号');"
+"$('uval').required=!same;$('uval').inputMode=type==='mobile'?'tel':type==='email'?'email':'text';}"
 "fetch('/status').then(r=>r.json()).then(d=>{"
 "$('ssid').value=d.ssid||'';savedWifi=d.ssid||'';scanWifi();"
 "if(d.ssid){$('pass').placeholder='已保存（'+(d.pass_set?'********':'未设置密码')+'），留空不修改'}"
 "$('url').value=d.url||'';"
 "if(d.ak_set){$('ak').placeholder='已设置 '+d.ak_mask+'，输入新值以更换'}"
 "if(d.sk_set){$('sk').placeholder='已设置，留空表示不修改'}"
-"$('uval').placeholder=d.uval_mask?'已设置 '+d.uval_mask+'，留空不修改':'填写归属账号';$('tmpl').value=d.tmpl||'';"
-"$('delete_done').checked=!!d.delete_done;"
+"savedUserType=d.utype||'mobile';savedOwner=d.uval_mask||'';$('utype').value=savedUserType;updateUserType();$('tmpl').value=d.tmpl||'';"
+"$('delete_done').checked=!!d.delete_done;$('upload').checked=!!d.upload;"
 "const current={wifi:d.ssid||'未设置',password:d.pass_set?'已设置（********）':'未设置',"
 "service:d.url||'未设置',ak:d.ak_mask||'未设置',sk:d.sk_set?'已设置（********）':'未设置',"
-"type:d.utype||'未设置',owner:d.uval_mask||'未设置',template:d.tmpl||'默认模板',"
+"type:userTypes[d.utype]||d.utype||'未设置',owner:d.uval_mask||'未设置',template:d.tmpl||'默认模板',"
 "upload:d.upload?'已开启':'未开启',cleanup:d.delete_done?'已开启':'已关闭'};"
 "Object.entries(current).forEach(([k,v])=>{$('current_'+k).textContent=v;});"
 "$('status').innerText='设备版本 '+d.ver+' · '+(d.sd?'预计还可录 '+d.free_min+' 分钟':'SD 卡不可用')+' · '+d.ap;}).catch(()=>{$('status').textContent='读取配置失败，请刷新页面';document.querySelectorAll('dd').forEach(e=>e.textContent='读取失败');scanWifi();});"
 "const esc=s=>encodeURIComponent(s);"
 "function save(){"
+"if($('utype').value!==savedUserType&&!$('uval').value.trim()){const m=$('msg');m.style.display='block';m.className='bad';m.textContent='更换用户类型后，请填写对应的归属账号';return;}"
 "const b='ssid='+esc($('ssid').value)+'&pass='+esc($('pass').value)"
 "+'&url='+esc($('url').value)+'&ak='+esc($('ak').value)"
 "+'&sk='+esc($('sk').value)+'&uval='+esc($('uval').value)"
-"+'&tmpl='+esc($('tmpl').value)+'&delete_done='+($('delete_done').checked?1:0);"
+"+'&utype='+esc($('utype').value)+'&upload='+($('upload').checked?1:0)+'&tmpl='+esc($('tmpl').value)+'&delete_done='+($('delete_done').checked?1:0);"
 "fetch('/save',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:b})"
 ".then(r=>r.json()).then(d=>{"
 "const m=$('msg');m.style.display='block';"
@@ -209,7 +230,7 @@ static esp_err_t h_status(httpd_req_t *req)
     cJSON_AddStringToObject(json, "uval_mask", owner_mask);
     cJSON_AddStringToObject(json, "utype", c->user_type);
     cJSON_AddStringToObject(json, "tmpl", c->template_code);
-    cJSON_AddBoolToObject(json, "upload", CONFIG_AINOTE_ENABLE_UPLOAD);
+    cJSON_AddBoolToObject(json, "upload", c->upload_enable);
     cJSON_AddBoolToObject(json, "delete_done", c->delete_after_success);
     cJSON_AddStringToObject(json, "ver", esp_app_get_description()->version);
     cJSON_AddBoolToObject(json, "sd", sd_ok);
@@ -299,6 +320,19 @@ static esp_err_t h_save(httpd_req_t *req)
     char val[192];
     int fail = 0;
 
+    char user_type[16], user_value[192];
+    bool has_type = form_get(body, "utype", user_type, sizeof(user_type));
+    bool has_value = form_get(body, "uval", user_value, sizeof(user_value)) && user_value[0];
+    if (has_type) {
+        bool valid = strcmp(user_type, "mobile") == 0 || strcmp(user_type, "username") == 0 ||
+                     strcmp(user_type, "email") == 0 || strcmp(user_type, "login") == 0 ||
+                     strcmp(user_type, "srcId") == 0;
+        if (!valid || (strcmp(user_type, app_cfg_get()->user_type) != 0 && !has_value)) {
+            httpd_resp_set_type(req, "application/json");
+            return httpd_resp_send(req, "{\"ok\":false,\"err\":\"用户类型无效或缺少对应归属账号\"}", HTTPD_RESP_USE_STRLEN);
+        }
+    }
+
     /* 明文回显字段: 空=清除回默认; 密钥类(pass/sk/ak): 空=保持不变 */
     if (form_get(body, "ssid", val, sizeof(val)) && val[0]) fail |= app_cfg_set("ssid", val);
     if (form_get(body, "pass", val, sizeof(val)) && val[0]) fail |= app_cfg_set("pass", val);
@@ -306,8 +340,10 @@ static esp_err_t h_save(httpd_req_t *req)
     if (form_get(body, "url",  val, sizeof(val))) fail |= app_cfg_set("url",  val);
     if (form_get(body, "ak",   val, sizeof(val)) && val[0]) fail |= app_cfg_set("ak", val);
     if (form_get(body, "sk",   val, sizeof(val)) && val[0]) fail |= app_cfg_set("sk", val);
+    if (has_type) fail |= app_cfg_set("utype", user_type);
     if (form_get(body, "uval", val, sizeof(val)) && val[0]) fail |= app_cfg_set("uval", val);
     if (form_get(body, "tmpl", val, sizeof(val))) fail |= app_cfg_set("tmpl", val);
+    if (form_get(body, "upload", val, sizeof(val))) fail |= app_cfg_set_upload(strcmp(val, "1") == 0);
     if (form_get(body, "delete_done", val, sizeof(val))) {
         fail |= app_cfg_set_delete_after_success(strcmp(val, "1") == 0);
     }
@@ -349,7 +385,7 @@ void config_portal_start(void)
     /* 扫描需要保留 STA 接口，配置期间暂停自动重连。 */
     wifi_sta_pause_reconnect();
     esp_wifi_stop();
-    esp_netif_create_default_wifi_ap();
+    esp_netif_t *ap = esp_netif_create_default_wifi_ap();
 
     wifi_config_t wc = { 0 };
     strlcpy((char *)wc.ap.ssid, ap_ssid, sizeof(wc.ap.ssid));
@@ -368,7 +404,7 @@ void config_portal_start(void)
     httpd_handle_t server = NULL;
     if (httpd_start(&server, &hc) != ESP_OK) {
         ESP_LOGE(TAG, "Web 服务启动失败!");
-        return;
+        goto cleanup;
     }
 
     httpd_uri_t u;
@@ -385,7 +421,16 @@ void config_portal_start(void)
     u.uri = "/connecttest.txt";               httpd_register_uri_handler(server, &u);
 
     /* 阻塞在此, 直到 save 触发 esp_restart() */
-    while (1) {
-        vTaskDelay(pdMS_TO_TICKS(1000));
+    while (!stop_requested) {
+        vTaskDelay(pdMS_TO_TICKS(100));
     }
+    httpd_stop(server);
+cleanup:
+    esp_wifi_scan_stop();
+    esp_wifi_stop();
+    esp_wifi_set_mode(WIFI_MODE_STA);
+    esp_netif_destroy_default_wifi(ap);
+    esp_wifi_start();
+    wifi_sta_resume_reconnect();
+    stop_requested = false;
 }
