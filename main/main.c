@@ -182,12 +182,10 @@ static void session_task(void *arg)
         return;
     }
 
-    if (upload_queue_enabled()) {
+    {
         if (!upload_queue_add(fname, now, duration_sec)) {
             ESP_LOGE(TAG, "无法登记待传任务，录音保留在 SD 卡");
         }
-    } else {
-        ESP_LOGI(TAG, "仅本地保存: %s", fname);
     }
     s_state = ST_IDLE;
     vTaskDelete(NULL);

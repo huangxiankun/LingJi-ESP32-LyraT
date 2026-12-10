@@ -18,6 +18,7 @@ typedef struct {
     char user_type[16];       /* mobile / username / email / login / srcId */
     char user_value[64];      /* 用户标识值(手机号) */
     char template_code[64];   /* 纪要模板, 空用默认 */
+    bool delete_after_success;
     bool upload_enable;       /* 录音后自动上传 */
 } app_cfg_t;
 
@@ -30,6 +31,7 @@ int app_cfg_set(const char *key, const char *value);   /* key: ssid pass url ak 
 
 /** upload 开关专用 */
 int app_cfg_set_upload(bool enable);
+int app_cfg_set_delete_after_success(bool enable);
 
 /** 配置是否已准备就绪(WiFi 名已设置且非占位值) */
 bool app_cfg_wifi_ready(void);

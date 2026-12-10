@@ -6,6 +6,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include <dirent.h>
+#include <errno.h>
 #include <stddef.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -13,7 +14,7 @@
 #include <unistd.h>
 #include "esp_rom_crc.h"
 
-enum stage { CREATE, UPLOAD, NOTIFY, POLL, DONE };
+enum stage { CREATE, UPLOAD, NOTIFY, POLL, DONE, SUCCEEDED };
 typedef struct {
     uint32_t version, stage, seconds, destination;
     int64_t recorded_at;
@@ -30,7 +31,7 @@ bool upload_queue_enabled(void)
 {
 #if CONFIG_AINOTE_ENABLE_UPLOAD
     const app_cfg_t *cfg = app_cfg_get();
-    return cfg->upload_enable && cfg->base_url[0] && cfg->ak[0] && cfg->sk[0] && cfg->user_value[0];
+    return cfg->base_url[0] && cfg->ak[0] && cfg->sk[0] && cfg->user_value[0];
 #else
     return false;
 #endif
@@ -60,7 +61,7 @@ bool upload_queue_add(const char *wav, time_t recorded_at, uint32_t seconds)
     snprintf(tmp, sizeof(tmp), "%s.tmp", wav);
     snprintf(path, sizeof(path), "%s.job", wav);
     job_t job = { .version = 1, .stage = CREATE, .seconds = seconds,
-                  .destination = destination(), .recorded_at = recorded_at };
+                  .destination = upload_queue_enabled() ? destination() : 0, .recorded_at = recorded_at };
     job.checksum = checksum(&job);
     FILE *f = fopen(tmp, "wb");
     if (!f) return false;
@@ -77,7 +78,7 @@ static void process_job(const char *wav, const char *path)
     job_t job, next;
     long offset = 0;
     while (fread(&next, sizeof(next), 1, f) == 1) {
-        if (next.version != 1 || next.stage > DONE || next.checksum != checksum(&next)) {
+        if (next.version != 1 || next.stage > SUCCEEDED || next.checksum != checksum(&next)) {
             ESP_LOGE(TAG, "待传记录损坏，已保留原文件");
             fclose(f);
             return;
@@ -85,12 +86,20 @@ static void process_job(const char *wav, const char *path)
         job = next;
         offset += sizeof(job);
     }
-    if (!offset || ferror(f) || job.destination != destination() || fseek(f, offset, SEEK_SET)) {
+    if (!offset || ferror(f) || (job.destination && job.destination != destination()) || fseek(f, offset, SEEK_SET)) {
         fclose(f);
         return;
     }
 
-    while (job.stage < DONE && wifi_sta_connected()) {
+    if (!job.destination && upload_queue_enabled()) {
+        job.destination = destination();
+        job.checksum = checksum(&job);
+        if (fwrite(&job, sizeof(job), 1, f) != 1 || fflush(f) || fsync(fileno(f))) {
+            fclose(f);
+            return;
+        }
+    }
+    while (job.stage < DONE && upload_queue_enabled() && wifi_sta_connected()) {
         esp_err_t err;
         long status = 0;
         switch (job.stage) {
@@ -104,7 +113,7 @@ static void process_job(const char *wav, const char *path)
             break;
         }
         if (job.stage == POLL && status != 3 && status != 4 && status != 5) break;
-        ++job.stage;
+        job.stage = job.stage == POLL && status == 3 ? SUCCEEDED : job.stage + 1;
         job.checksum = checksum(&job);
         if (fwrite(&job, sizeof(job), 1, f) != 1 || fflush(f) || fsync(fileno(f))) {
             ESP_LOGE(TAG, "无法保存上传进度");
@@ -115,10 +124,16 @@ static void process_job(const char *wav, const char *path)
             ESP_LOGI(TAG, "上传完成，已通知转写 nid=%s", job.session.nid);
             break;
         }
-        if (job.stage == DONE) ESP_LOGI(TAG, "转写结束 status=%ld nid=%s", status, job.session.nid);
+        if (job.stage >= DONE) ESP_LOGI(TAG, "转写结束 status=%ld nid=%s", status, job.session.nid);
     }
     fclose(f);
-    if (job.stage == DONE) unlink(path);
+    if (job.stage == SUCCEEDED && app_cfg_get()->delete_after_success) {
+        if (unlink(wav) != 0 && errno != ENOENT) {
+            ESP_LOGE(TAG, "删除已完成的录音失败，稍后重试");
+            return;
+        }
+    }
+    if (job.stage >= DONE) unlink(path);
 }
 
 static void upload_task(void *arg)

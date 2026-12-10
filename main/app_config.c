@@ -56,8 +56,12 @@ const app_cfg_t *app_cfg_get(void)
         uint8_t up = CONFIG_AINOTE_ENABLE_UPLOAD ? 1 : 0;
         nvs_get_u8(h, "upload", &up);
         s_cfg.upload_enable = (up != 0);
+        uint8_t delete_after = 0;
+        nvs_get_u8(h, "delete_done", &delete_after);
+        s_cfg.delete_after_success = delete_after != 0;
         nvs_close(h);
     }
+    s_cfg.upload_enable = true;
     s_loaded = true;
     ESP_LOGI(TAG, "配置已载入 (WiFi=%s, 上传=%s)",
              s_cfg.wifi_ssid[0] ? "已设置" : "未设置",
@@ -115,4 +119,15 @@ bool app_cfg_wifi_ready(void)
 {
     const app_cfg_t *c = app_cfg_get();
     return c->wifi_ssid[0] && strcmp(c->wifi_ssid, "your-ssid") != 0;
+}
+
+int app_cfg_set_delete_after_success(bool enable)
+{
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(NS, NVS_READWRITE, &h);
+    if (err != ESP_OK) return err;
+    err = nvs_set_u8(h, "delete_done", enable ? 1 : 0);
+    if (err == ESP_OK) err = nvs_commit(h);
+    nvs_close(h);
+    return err;
 }

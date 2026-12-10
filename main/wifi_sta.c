@@ -5,6 +5,7 @@
  * 断开时打印 reason code, 便于快速定位: 201=找不到AP, 202/15=密码或加密不匹配...
  */
 #include <string.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include "esp_log.h"
 #include "esp_check.h"
@@ -36,6 +37,10 @@ static const char *reason_str(int r)
     }
 }
 
+static atomic_bool reconnect_enabled = true;
+
+void wifi_sta_pause_reconnect(void) { reconnect_enabled = false; }
+
 static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_CONNECTED) {
@@ -45,7 +50,7 @@ static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         xEventGroupClearBits(s_eg, WIFI_CONNECTED_BIT);
         s_last_reason = d->reason;
         ESP_LOGW(TAG, "断开 reason=%d %s, 自动重连...", d->reason, reason_str(d->reason));
-        esp_wifi_connect();
+        if (reconnect_enabled) esp_wifi_connect();
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         ip_event_got_ip_t *e = (ip_event_got_ip_t *)data;
         ESP_LOGI(TAG, "已连接, IP: " IPSTR, IP2STR(&e->ip_info.ip));

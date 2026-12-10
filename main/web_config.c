@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include "esp_log.h"
+#include "cJSON.h"
 #include "esp_wifi.h"
 #include "esp_vfs_fat.h"
 #include "esp_netif.h"
@@ -42,6 +43,8 @@ static const char PAGE_INDEX[] =
 "padding:13px 20px;font-size:16px;width:100%;font-weight:600}"
 "button:active{background:#1d4ed8}.hint{font-size:12px;color:#9ca3af}"
 "#msg{text-align:center;padding:14px;font-size:15px;border-radius:8px;display:none;margin-top:10px}"
+"dl{display:grid;grid-template-columns:110px 1fr;gap:8px;margin:0;font-size:14px}"
+"dt{color:#6b7280}dd{margin:0;overflow-wrap:anywhere}"
 ".ok{background:#ecfdf5;color:#065f46}.bad{background:#fef2f2;color:#991b1b}"
 "</style></head><body>"
 
@@ -49,8 +52,13 @@ static const char PAGE_INDEX[] =
 "<p class='sub'>保存后设备将自动重启并连接新网络</p>"
 "<div id='status' class='hint'>加载设备状态…</div></div>"
 
+"<div class='card'><h2>当前配置</h2><p class='hint'>以下为设备当前已生效配置，修改表单并保存后重启生效。</p><dl><dt>WiFi 名称</dt><dd id='current_wifi'>加载中…</dd><dt>WiFi 密码</dt><dd id='current_password'>加载中…</dd><dt>聆记服务</dt><dd id='current_service'>加载中…</dd><dt>AK</dt><dd id='current_ak'>加载中…</dd><dt>SK</dt><dd id='current_sk'>加载中…</dd><dt>用户类型</dt><dd id='current_type'>加载中…</dd><dt>归属账号</dt><dd id='current_owner'>加载中…</dd><dt>纪要模板</dt><dd id='current_template'>加载中…</dd><dt>自动上传</dt><dd id='current_upload'>加载中…</dd><dt>成功后删除录音</dt><dd id='current_cleanup'>加载中…</dd></dl></div>"
+
 "<div class='card'><h2>📶 会议现场 WiFi（2.4G）</h2>"
-"<label>WiFi 名称</label><input id='ssid' type='text' maxlength='32' placeholder='请输入 WiFi 名称'>"
+"<label>WiFi 名称</label><select id='wifi_list' onchange='chooseWifi()'><option value=''>正在读取…</option></select>"
+"<button id='scan' type='button' onclick='scanWifi()' style='margin-top:8px'>刷新网络列表</button>"
+"<p id='scan_status' class='hint' role='status'></p>"
+"<input id='ssid' type='text' maxlength='32' placeholder='输入隐藏网络名称' hidden>"
 "<label>WiFi 密码</label><input id='pass' type='password' maxlength='64' placeholder='留空表示不修改'>"
 "<p class='hint'>注意：路由器需为 2.4G 频段（5G 的 WiFi 名称通常带 5G 字样）</p></div>"
 
@@ -60,37 +68,59 @@ static const char PAGE_INDEX[] =
 "<label>SK（签名密钥）</label><input id='sk' type='password' maxlength='120' placeholder='留空表示不修改'>"
 "<label>纪要归属人手机号</label><input id='uval' type='text' maxlength='32' placeholder='转写结果归这个账号'>"
 "<label>纪要模板</label><input id='tmpl' type='text' maxlength='63' placeholder='留空用默认模板'>"
-"<div class='row'><input type='checkbox' id='upload' style='width:18px;height:18px'>"
-"<label for='upload' style='margin:0'>录音后自动上传转写</label></div></div>"
+"<div class='row'><input type='checkbox' id='delete_done' style='width:18px;height:18px'>"
+"<label for='delete_done' style='margin:0'>转写成功后删除 SD 卡上的录音</label></div></div>"
 
 "<div class='card'><div class='row' style='margin:0'>"
 "<button onclick='save()'>💾 保存并重启</button></div>"
 "<div id='msg'></div>"
-"<p class='hint' style='text-align:center;margin-top:12px'>录音：短按 REC 开始 / 再按结束 · 配置模式：待机时长按 REC 3 秒</p>"
+"<p class='hint' style='text-align:center;margin-top:12px'>录音：短按 REC 开始 / 再按结束 · 配置模式：待机时短按 MODE</p>"
 "</div>"
 
 "<script>"
-"const $=i=>document.getElementById(i);"
+"const $=i=>document.getElementById(i);let savedWifi='';"
+"function chooseWifi(){const v=$('wifi_list').value;$('ssid').hidden=$('wifi_list').selectedIndex!==$('wifi_list').options.length-1;"
+"if($('wifi_list').selectedIndex!==$('wifi_list').options.length-1)$('ssid').value=v;}"
+"async function scanWifi(){"
+"const selected=$('ssid').value||savedWifi;$('scan').disabled=true;$('scan_status').textContent='正在扫描附近的 2.4G 网络…';"
+"try{const r=await fetch('/wifi/scan',{cache:'no-store'});if(!r.ok)throw new Error();const d=await r.json();"
+"const list=$('wifi_list');list.replaceChildren();"
+"const add=(value,label)=>{const o=document.createElement('option');o.value=value;o.textContent=label;list.appendChild(o);};"
+"add('','请选择 WiFi');d.networks.forEach(n=>add(n.ssid,n.ssid+' · '+n.rssi+' dBm'));"
+"if(selected&&!d.networks.some(n=>n.ssid===selected))add(selected,selected+'（已选择，当前未发现）');"
+"add('manual','手动输入隐藏网络');list.value=selected;chooseWifi();"
+"$('scan_status').textContent=d.networks.length?'请选择网络后填写密码':'未发现网络，可刷新或手动输入';"
+"}catch(e){const list=$('wifi_list');list.replaceChildren();"
+"if(selected){const o=document.createElement('option');o.value=selected;o.textContent=selected;list.appendChild(o);}"
+"const o=document.createElement('option');o.value='manual';o.textContent='手动输入网络名称';list.appendChild(o);"
+"list.value=selected||'manual';chooseWifi();$('scan_status').textContent='扫描失败，请刷新重试或手动输入';"
+"}finally{$('scan').disabled=false;}}"
+
 "fetch('/status').then(r=>r.json()).then(d=>{"
-"$('ssid').value=d.ssid||'';"
-"if(d.ssid){$('pass').placeholder='已保存（'+(d.pass_len>0?'********':'未设置密码')+'），留空不修改'}"
+"$('ssid').value=d.ssid||'';savedWifi=d.ssid||'';scanWifi();"
+"if(d.ssid){$('pass').placeholder='已保存（'+(d.pass_set?'********':'未设置密码')+'），留空不修改'}"
 "$('url').value=d.url||'';"
-"if(d.ak){$('ak').placeholder='已设置 '+d.ak_mask+'，输入新值以更换'}"
+"if(d.ak_set){$('ak').placeholder='已设置 '+d.ak_mask+'，输入新值以更换'}"
 "if(d.sk_set){$('sk').placeholder='已设置，留空表示不修改'}"
-"$('uval').value=d.uval||'';$('tmpl').value=d.tmpl||'';"
-"$('upload').checked=!!d.upload;"
-"$('status').innerText='设备版本 '+d.ver+' · '+(d.sd?'预计还可录 '+d.free_min+' 分钟':'SD 卡不可用')+' · '+d.ap;});"
+"$('uval').placeholder=d.uval_mask?'已设置 '+d.uval_mask+'，留空不修改':'填写归属账号';$('tmpl').value=d.tmpl||'';"
+"$('delete_done').checked=!!d.delete_done;"
+"const current={wifi:d.ssid||'未设置',password:d.pass_set?'已设置（********）':'未设置',"
+"service:d.url||'未设置',ak:d.ak_mask||'未设置',sk:d.sk_set?'已设置（********）':'未设置',"
+"type:d.utype||'未设置',owner:d.uval_mask||'未设置',template:d.tmpl||'默认模板',"
+"upload:d.upload?'已开启':'未开启',cleanup:d.delete_done?'已开启':'已关闭'};"
+"Object.entries(current).forEach(([k,v])=>{$('current_'+k).textContent=v;});"
+"$('status').innerText='设备版本 '+d.ver+' · '+(d.sd?'预计还可录 '+d.free_min+' 分钟':'SD 卡不可用')+' · '+d.ap;}).catch(()=>{$('status').textContent='读取配置失败，请刷新页面';document.querySelectorAll('dd').forEach(e=>e.textContent='读取失败');scanWifi();});"
 "const esc=s=>encodeURIComponent(s);"
 "function save(){"
 "const b='ssid='+esc($('ssid').value)+'&pass='+esc($('pass').value)"
 "+'&url='+esc($('url').value)+'&ak='+esc($('ak').value)"
 "+'&sk='+esc($('sk').value)+'&uval='+esc($('uval').value)"
-"+'&tmpl='+esc($('tmpl').value)+'&upload='+($('upload').checked?1:0);"
+"+'&tmpl='+esc($('tmpl').value)+'&delete_done='+($('delete_done').checked?1:0);"
 "fetch('/save',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:b})"
 ".then(r=>r.json()).then(d=>{"
 "const m=$('msg');m.style.display='block';"
 "if(d.ok){m.className='ok';m.innerHTML='✅ 已保存，设备 3 秒后自动重启。<br>请等待 20 秒后查看设备指示灯变为待机';}"
-"else{m.className='bad';m.textContent='❌ 保存失败：'+(d.err||'请重试')}}""}).catch(e=>{"
+"else{m.className='bad';m.textContent='❌ 保存失败：'+(d.err||'请重试')}}).catch(e=>{"
 "const m=$('msg');m.style.display='block';m.className='bad';m.textContent='❌ 网络异常，请重试'});}"
 "</script></body></html>";
 
@@ -155,29 +185,96 @@ static esp_err_t h_status(httpd_req_t *req)
 {
     const app_cfg_t *c = app_cfg_get();
 
-    char ak_mask[64] = "";
-    if (c->ak[0]) {                              /* AK 脱敏: 前4后4 */
-        size_t l = strlen(c->ak);
-        if (l <= 8) snprintf(ak_mask, sizeof(ak_mask), "****");
-        else snprintf(ak_mask, sizeof(ak_mask), "%.4s…%.4s", c->ak, c->ak + l - 4);
+    char ak_mask[32] = "", owner_mask[32] = "";
+    if (c->ak[0]) {
+        size_t len = strlen(c->ak);
+        if (len <= 8) snprintf(ak_mask, sizeof(ak_mask), "********");
+        else snprintf(ak_mask, sizeof(ak_mask), "%.4s****%.4s", c->ak, c->ak + len - 4);
     }
-
-    uint64_t total_bytes, free_bytes;
+    if (c->user_value[0]) {
+        size_t len = strlen(c->user_value);
+        if (len <= 4) snprintf(owner_mask, sizeof(owner_mask), "****");
+        else snprintf(owner_mask, sizeof(owner_mask), "****%.4s", c->user_value + len - 4);
+    }
+    uint64_t total_bytes = 0, free_bytes = 0;
     bool sd_ok = esp_vfs_fat_info("/sdcard", &total_bytes, &free_bytes) == ESP_OK;
-    char json[640];
-    snprintf(json, sizeof(json),
-        "{\"ssid\":\"%s\",\"pass_len\":%d,\"url\":\"%s\",\"ak_mask\":\"%s\","
-        "\"sk_set\":%s,\"uval\":\"%s\",\"tmpl\":\"%s\",\"upload\":%s,"
-        "\"ver\":\"%s\",\"sd\":%s,\"free_min\":%llu,\"ap\":\"%s\"}",
-        c->wifi_ssid, (int)strlen(c->wifi_pass), c->base_url, ak_mask,
-        c->sk[0] ? "true" : "false", c->user_value, c->template_code,
-        c->upload_enable ? "true" : "false",
-        esp_app_get_description()->version,
-        sd_ok ? "true" : "false",
-        sd_ok ? (unsigned long long)(free_bytes / (64000ULL * 60)) : 0ULL,
-        ap_ssid);
+    cJSON *json = cJSON_CreateObject();
+    if (!json) return ESP_ERR_NO_MEM;
+    cJSON_AddStringToObject(json, "ssid", c->wifi_ssid);
+    cJSON_AddBoolToObject(json, "pass_set", c->wifi_pass[0] != 0);
+    cJSON_AddStringToObject(json, "url", c->base_url);
+    cJSON_AddBoolToObject(json, "ak_set", c->ak[0] != 0);
+    cJSON_AddStringToObject(json, "ak_mask", ak_mask);
+    cJSON_AddBoolToObject(json, "sk_set", c->sk[0] != 0);
+    cJSON_AddStringToObject(json, "uval_mask", owner_mask);
+    cJSON_AddStringToObject(json, "utype", c->user_type);
+    cJSON_AddStringToObject(json, "tmpl", c->template_code);
+    cJSON_AddBoolToObject(json, "upload", CONFIG_AINOTE_ENABLE_UPLOAD);
+    cJSON_AddBoolToObject(json, "delete_done", c->delete_after_success);
+    cJSON_AddStringToObject(json, "ver", esp_app_get_description()->version);
+    cJSON_AddBoolToObject(json, "sd", sd_ok);
+    cJSON_AddNumberToObject(json, "free_min", sd_ok ? free_bytes / (64000ULL * 60) : 0);
+    cJSON_AddStringToObject(json, "ap", ap_ssid);
+    char *body = cJSON_PrintUnformatted(json);
+    cJSON_Delete(json);
+    if (!body) return ESP_ERR_NO_MEM;
     httpd_resp_set_type(req, "application/json");
-    return httpd_resp_send(req, json, HTTPD_RESP_USE_STRLEN);
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    esp_err_t err = httpd_resp_send(req, body, HTTPD_RESP_USE_STRLEN);
+    cJSON_free(body);
+    return err;
+}
+
+static esp_err_t h_wifi_scan(httpd_req_t *req)
+{
+    wifi_scan_config_t config = {
+        .show_hidden = false,
+        .scan_type = WIFI_SCAN_TYPE_ACTIVE,
+        .scan_time.active = { .min = 100, .max = 150 },
+    };
+    uint16_t count = 32;
+    wifi_ap_record_t *records = calloc(count, sizeof(*records));
+    if (!records) return ESP_ERR_NO_MEM;
+    esp_err_t err = esp_wifi_scan_start(&config, true);
+    if (err == ESP_OK) err = esp_wifi_scan_get_ap_records(&count, records);
+    if (err != ESP_OK) {
+        esp_wifi_clear_ap_list();
+        free(records);
+        httpd_resp_set_status(req, "503 Service Unavailable");
+        return httpd_resp_send(req, "Scan failed", HTTPD_RESP_USE_STRLEN);
+    }
+    cJSON *root = cJSON_CreateObject();
+    cJSON *networks = root ? cJSON_AddArrayToObject(root, "networks") : NULL;
+    if (!networks) {
+        cJSON_Delete(root);
+        free(records);
+        return ESP_ERR_NO_MEM;
+    }
+    for (uint16_t i = 0; i < count; ++i) {
+        if (!records[i].ssid[0] || strcmp((char *)records[i].ssid, ap_ssid) == 0) continue;
+        bool duplicate = false;
+        for (uint16_t j = 0; j < i; ++j) {
+            if (strcmp((char *)records[i].ssid, (char *)records[j].ssid) == 0) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (duplicate) continue;
+        cJSON *network = cJSON_CreateObject();
+        if (!network) continue;
+        cJSON_AddStringToObject(network, "ssid", (char *)records[i].ssid);
+        cJSON_AddNumberToObject(network, "rssi", records[i].rssi);
+        cJSON_AddItemToArray(networks, network);
+    }
+    free(records);
+    char *body = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (!body) return ESP_ERR_NO_MEM;
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    err = httpd_resp_send(req, body, HTTPD_RESP_USE_STRLEN);
+    cJSON_free(body);
+    return err;
 }
 
 static esp_err_t h_save(httpd_req_t *req)
@@ -209,10 +306,10 @@ static esp_err_t h_save(httpd_req_t *req)
     if (form_get(body, "url",  val, sizeof(val))) fail |= app_cfg_set("url",  val);
     if (form_get(body, "ak",   val, sizeof(val)) && val[0]) fail |= app_cfg_set("ak", val);
     if (form_get(body, "sk",   val, sizeof(val)) && val[0]) fail |= app_cfg_set("sk", val);
-    if (form_get(body, "uval", val, sizeof(val))) fail |= app_cfg_set("uval", val);
+    if (form_get(body, "uval", val, sizeof(val)) && val[0]) fail |= app_cfg_set("uval", val);
     if (form_get(body, "tmpl", val, sizeof(val))) fail |= app_cfg_set("tmpl", val);
-    if (form_get(body, "upload", val, sizeof(val))) {
-        fail |= app_cfg_set_upload(strcmp(val, "1") == 0);
+    if (form_get(body, "delete_done", val, sizeof(val))) {
+        fail |= app_cfg_set_delete_after_success(strcmp(val, "1") == 0);
     }
 
     httpd_resp_set_type(req, "application/json");
@@ -249,12 +346,9 @@ void config_portal_start(void)
     ESP_LOGW(TAG, "  手机连上后弹出配置页, 或浏览器打开 http://192.168.4.1");
     ESP_LOGW(TAG, "========================================");
 
-    /* STA 资源回收(可能来自连接失败现场), 切 AP */
+    /* 扫描需要保留 STA 接口，配置期间暂停自动重连。 */
+    wifi_sta_pause_reconnect();
     esp_wifi_stop();
-    esp_netif_t *sta = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
-    if (sta) {
-        esp_netif_destroy(sta);
-    }
     esp_netif_create_default_wifi_ap();
 
     wifi_config_t wc = { 0 };
@@ -263,7 +357,7 @@ void config_portal_start(void)
     wc.ap.channel = 1;
     wc.ap.max_connection = 2;
     wc.ap.authmode = WIFI_AUTH_OPEN;
-    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_AP));
+    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_APSTA));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &wc));
     ESP_ERROR_CHECK(esp_wifi_start());
 
@@ -282,6 +376,7 @@ void config_portal_start(void)
     u.uri = "/";        u.method = HTTP_GET;  u.handler = h_index;  httpd_register_uri_handler(server, &u);
     u.uri = "/status";  u.method = HTTP_GET;  u.handler = h_status; httpd_register_uri_handler(server, &u);
     u.uri = "/save";    u.method = HTTP_POST; u.handler = h_save;   httpd_register_uri_handler(server, &u);
+    u.uri = "/wifi/scan"; u.method = HTTP_GET; u.handler = h_wifi_scan; httpd_register_uri_handler(server, &u);
     /* 强制弹窗探测路径 */
     u.method = HTTP_GET; u.handler = h_redirect;
     u.uri = "/generate_204";                  httpd_register_uri_handler(server, &u);
