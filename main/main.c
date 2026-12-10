@@ -21,6 +21,7 @@
 #include <time.h>
 #include <sys/stat.h>
 #include "esp_log.h"
+#include "esp_check.h"
 #include "nvs_flash.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -210,17 +211,46 @@ static control_key_t control_keys[] = {
 
 static bool controls_init(void)
 {
-    if (touch_pad_init() != ESP_OK ||
-        touch_pad_config(BUTTON_SET_ID, 0) != ESP_OK ||
-        touch_pad_config(BUTTON_PLAY_ID, 0) != ESP_OK ||
-        touch_pad_set_fsm_mode(TOUCH_FSM_MODE_TIMER) != ESP_OK ||
-        touch_pad_filter_start(10) != ESP_OK) return false;
-    vTaskDelay(pdMS_TO_TICKS(100));
+    esp_err_t ret = touch_pad_init();
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "触摸驱动初始化失败: %s", esp_err_to_name(ret));
+        return false;
+    }
+    /* Configure channels after selecting timer mode so the driver enables
+     * their hardware scan masks. The default software mode clears those masks. */
+    ESP_GOTO_ON_ERROR(touch_pad_set_fsm_mode(TOUCH_FSM_MODE_TIMER), fail, TAG, "设置触摸扫描模式");
+    ESP_GOTO_ON_ERROR(touch_pad_config(BUTTON_SET_ID, 0), fail, TAG, "配置 SET 通道");
+    ESP_GOTO_ON_ERROR(touch_pad_config(BUTTON_PLAY_ID, 0), fail, TAG, "配置 PLAY 通道");
+    ESP_GOTO_ON_ERROR(touch_pad_filter_start(10), fail, TAG, "启动触摸滤波");
+
     for (unsigned i = 0; i < 2; ++i) {
-        if (touch_pad_read_filtered(control_keys[i].pad, &control_keys[i].baseline) != ESP_OK ||
-            !control_keys[i].baseline) return false;
+        control_key_t *key = &control_keys[i];
+        uint32_t total = 0;
+        unsigned samples = 0;
+        for (unsigned attempt = 0; attempt < 50 && samples < 5; ++attempt) {
+            vTaskDelay(pdMS_TO_TICKS(20));
+            uint16_t value = 0;
+            ret = touch_pad_read_filtered(key->pad, &value);
+            if (ret == ESP_OK && value) {
+                total += value;
+                ++samples;
+            }
+        }
+        if (samples < 5) {
+            ESP_LOGE(TAG, "%s 触摸校准失败 pad=%d samples=%u err=%s",
+                     i == 0 ? "SET" : "PLAY", key->pad, samples, esp_err_to_name(ret));
+            goto fail;
+        }
+        key->baseline = total / samples;
+        key->held = 0;
+        key->down = false;
+        ESP_LOGI(TAG, "%s 触摸键就绪 pad=%d baseline=%u",
+                 i == 0 ? "SET" : "PLAY", key->pad, key->baseline);
     }
     return true;
+fail:
+    touch_pad_deinit();
+    return false;
 }
 
 static void poll_controls(void)
