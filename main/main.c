@@ -26,6 +26,7 @@
 #include "freertos/task.h"
 #include "freertos/semphr.h"
 #include "driver/gpio.h"
+#include "driver/touch_sensor.h"
 #include "esp_netif_sntp.h"
 
 #include "audio_element.h"
@@ -102,7 +103,10 @@ static void led_task(void *arg)
 /* ---------- 配置模式任务包装 ---------- */
 static void portal_task(void *arg)
 {
+    upload_queue_setup(true);
+    while (upload_queue_busy()) vTaskDelay(pdMS_TO_TICKS(50));
     config_portal_start();
+    upload_queue_setup(false);
     s_state = ST_IDLE;
     vTaskDelete(NULL);
 }
@@ -192,14 +196,65 @@ static void session_task(void *arg)
     vTaskDelete(NULL);
 }
 
+/* LyraT PLAY/SET are capacitive pads, using board-defined touch channels. */
+typedef struct {
+    touch_pad_t pad;
+    uint16_t baseline;
+    unsigned held;
+    bool down;
+} control_key_t;
+
+static control_key_t control_keys[] = {
+    { .pad = BUTTON_SET_ID }, { .pad = BUTTON_PLAY_ID },
+};
+
+static bool controls_init(void)
+{
+    if (touch_pad_init() != ESP_OK ||
+        touch_pad_config(BUTTON_SET_ID, 0) != ESP_OK ||
+        touch_pad_config(BUTTON_PLAY_ID, 0) != ESP_OK ||
+        touch_pad_set_fsm_mode(TOUCH_FSM_MODE_TIMER) != ESP_OK ||
+        touch_pad_filter_start(10) != ESP_OK) return false;
+    vTaskDelay(pdMS_TO_TICKS(100));
+    for (unsigned i = 0; i < 2; ++i) {
+        if (touch_pad_read_filtered(control_keys[i].pad, &control_keys[i].baseline) != ESP_OK ||
+            !control_keys[i].baseline) return false;
+    }
+    return true;
+}
+
+static void poll_controls(void)
+{
+    for (unsigned i = 0; i < 2; ++i) {
+        control_key_t *key = &control_keys[i];
+        uint16_t value;
+        if (touch_pad_read_filtered(key->pad, &value) != ESP_OK || !value) continue;
+        bool touched = value < key->baseline * (key->down ? 85 : 70) / 100;
+        if (touched) {
+            if (!key->down && ++key->held >= 3) {
+                key->down = true;
+                if (i == 0) upload_queue_pause();
+                else if (s_state != ST_SETUP) upload_queue_play();
+            }
+        } else {
+            key->held = 0;
+            key->down = false;
+            key->baseline = (key->baseline * 31U + value) / 32U;
+        }
+    }
+}
+
 /* ---------- 按键: REC=录音/停止, MODE=进配置模式 ---------- */
 static void button_task(void *arg)
 {
+    bool controls_ready = controls_init();
+    if (!controls_ready) ESP_LOGW(TAG, "PLAY/SET 触摸键初始化失败");
     int last_rec = 1, last_mode = 1;
     TickType_t last_act = 0;
 
     while (1) {
         TickType_t now = xTaskGetTickCount();
+        if (controls_ready) poll_controls();
 
         /* REC 按下沿: 待机=开始录音, 录音中=结束 */
         int rec = gpio_get_level(BTN_REC_GPIO);

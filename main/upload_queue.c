@@ -26,12 +26,45 @@ static const char *const stage_name[] = { "建会", "上传", "通知转写", "�
 static const char *TAG = "upload_queue";
 static TaskHandle_t worker;
 static atomic_bool busy;
+static atomic_bool paused, manual_run, setup_active;
+
+void upload_queue_pause(void)
+{
+    paused = true;
+    manual_run = false;
+    ainote_pause(true);
+    if (worker) xTaskNotifyGive(worker);
+    ESP_LOGI(TAG, "上传已暂停，按 PLAY 恢复");
+}
+
+void upload_queue_play(void)
+{
+    if (setup_active) return;
+    paused = false;
+    manual_run = true;
+    ainote_pause(false);
+    if (worker) xTaskNotifyGive(worker);
+    ESP_LOGI(TAG, "开始处理待传录音");
+}
+
+void upload_queue_setup(bool active)
+{
+    setup_active = active;
+    ainote_pause(active || paused);
+    if (worker) xTaskNotifyGive(worker);
+}
+
+
+static bool credentials_ready(void)
+{
+    const app_cfg_t *cfg = app_cfg_get();
+    return cfg->base_url[0] && cfg->ak[0] && cfg->sk[0] && cfg->user_value[0];
+}
 
 bool upload_queue_enabled(void)
 {
 #if CONFIG_AINOTE_ENABLE_UPLOAD
-    const app_cfg_t *cfg = app_cfg_get();
-    return cfg->upload_enable && cfg->base_url[0] && cfg->ak[0] && cfg->sk[0] && cfg->user_value[0];
+    return !paused && !setup_active && (app_cfg_get()->upload_enable || manual_run) && credentials_ready();
 #else
     return false;
 #endif
@@ -61,7 +94,7 @@ bool upload_queue_add(const char *wav, time_t recorded_at, uint32_t seconds)
     snprintf(tmp, sizeof(tmp), "%s.tmp", wav);
     snprintf(path, sizeof(path), "%s.job", wav);
     job_t job = { .version = 1, .stage = CREATE, .seconds = seconds,
-                  .destination = upload_queue_enabled() ? destination() : 0, .recorded_at = recorded_at };
+                  .destination = credentials_ready() ? destination() : 0, .recorded_at = recorded_at };
     job.checksum = checksum(&job);
     FILE *f = fopen(tmp, "wb");
     if (!f) return false;
@@ -127,6 +160,7 @@ static void process_job(const char *wav, const char *path)
         if (job.stage >= DONE) ESP_LOGI(TAG, "转写结束 status=%ld nid=%s", status, job.session.nid);
     }
     fclose(f);
+    if (paused || setup_active) return;
     if (job.stage == SUCCEEDED && app_cfg_get()->delete_after_success) {
         if (unlink(wav) != 0 && errno != ENOENT) {
             ESP_LOGE(TAG, "删除已完成的录音失败，稍后重试");
@@ -142,10 +176,12 @@ static void upload_task(void *arg)
         DIR *dir = upload_queue_enabled() && wifi_sta_connected() ? opendir("/sdcard") : NULL;
         if (dir) {
             struct dirent *entry;
-            while ((entry = readdir(dir)) != NULL) {
+            bool pending = false;
+            while (upload_queue_enabled() && (entry = readdir(dir)) != NULL) {
                 const char *name = entry->d_name;
                 size_t n = strlen(name);
                 if (n < 12 || n > 63 || strncmp(name, "rec_", 4) || strcmp(name + n - 8, ".wav.job")) continue;
+                pending = true;
                 char wav[80], path[80];
                 snprintf(path, sizeof(path), "/sdcard/%.*s", (int)n, name);
                 snprintf(wav, sizeof(wav), "/sdcard/%.*s", (int)n - 4, name);
@@ -154,6 +190,7 @@ static void upload_task(void *arg)
                 busy = false;
             }
             closedir(dir);
+            if (!pending) manual_run = false;
         }
         ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(10000));
     }

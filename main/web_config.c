@@ -89,7 +89,7 @@ static const char PAGE_INDEX[] =
 "<div class='card'><div class='row' style='margin:0'>"
 "<button onclick='save()'>💾 保存并重启</button></div>"
 "<div id='msg'></div>"
-"<p class='hint' style='text-align:center;margin-top:12px'>录音：短按 REC 开始 / 再按结束 · 配置模式：待机时短按 MODE</p>"
+"<p class='hint' style='text-align:center;margin-top:12px'>REC 录音开始/结束 · MODE 开关配置热点 · SET 暂停上传 · PLAY 开始/恢复上传</p>"
 "</div>"
 
 "<script>"

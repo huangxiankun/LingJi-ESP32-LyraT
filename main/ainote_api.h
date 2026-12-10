@@ -58,6 +58,8 @@ typedef struct {
     char etag[64];
 } ainote_session_t;
 
+void ainote_pause(bool pause);
+
 /** 注入服务配置 */
 void ainote_set_cfg(const ainote_cfg_t *cfg);
 

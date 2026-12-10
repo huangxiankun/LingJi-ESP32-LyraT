@@ -12,11 +12,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
+#include <stdatomic.h>
+#include <sys/socket.h>
+#include "freertos/semphr.h"
 #include <sys/stat.h>
 #include "esp_log.h"
 #include "esp_check.h"
 #include "esp_timer.h"
 #include "esp_heap_caps.h"
+#include "esp_wifi.h"
 #include "esp_http_client.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -40,6 +44,29 @@ static ainote_cfg_t s_cfg;
 static char s_token[2048];              /* tokenC 缓存 */
 static int64_t s_token_expire_ms = 0;   /* 失效时间戳 */
 
+static atomic_bool paused;
+static SemaphoreHandle_t socket_lock;
+static int active_socket = -1;
+
+void ainote_pause(bool pause)
+{
+    paused = pause;
+    if (pause && socket_lock) {
+        xSemaphoreTake(socket_lock, portMAX_DELAY);
+        if (active_socket >= 0) shutdown(active_socket, SHUT_RDWR);
+        xSemaphoreGive(socket_lock);
+    }
+}
+
+/* The upload worker owns cleanup. Control keys only interrupt socket I/O. */
+static void close_client(esp_http_client_handle_t client)
+{
+    xSemaphoreTake(socket_lock, portMAX_DELAY);
+    active_socket = -1;
+    xSemaphoreGive(socket_lock);
+    esp_http_client_cleanup(client);
+}
+
 /* ---------------- 基础 HTTP 封装 ---------------- */
 
 static int64_t now_ms(void)
@@ -59,6 +86,17 @@ static esp_err_t http_evt(esp_http_client_event_t *evt)
 {
     http_ctx_t *ctx = (http_ctx_t *)evt->user_data;
     switch (evt->event_id) {
+    case HTTP_EVENT_ON_CONNECTED:
+        xSemaphoreTake(socket_lock, portMAX_DELAY);
+        active_socket = esp_http_client_get_socket(evt->client);
+        if (paused && active_socket >= 0) shutdown(active_socket, SHUT_RDWR);
+        xSemaphoreGive(socket_lock);
+        break;
+    case HTTP_EVENT_DISCONNECTED:
+        xSemaphoreTake(socket_lock, portMAX_DELAY);
+        active_socket = -1;
+        xSemaphoreGive(socket_lock);
+        break;
     case HTTP_EVENT_ON_HEADER:
         /* IDF v5.5: 响应头经 header_key/header_value 传递, evt->data 为 NULL */
         if (evt->header_key && evt->header_value &&
@@ -112,6 +150,7 @@ static esp_err_t http_req(esp_http_client_method_t method, const char *url,
         .buffer_size = 4096,      /* 默认 512 太小: 响应头解析溢出 */
         .buffer_size_tx = 4096,   /* 默认 1024 太小: Bearer JWT 头>1KB 会截断请求 */
     };
+    if (paused) return ESP_ERR_INVALID_STATE;
     esp_http_client_handle_t c = esp_http_client_init(&cfg);
     ESP_RETURN_ON_FALSE(c != NULL, ESP_FAIL, TAG, "client init");
 
@@ -130,7 +169,7 @@ static esp_err_t http_req(esp_http_client_method_t method, const char *url,
         err = esp_http_client_perform(c);
     }
     if (ctx.overflow) {
-        esp_http_client_cleanup(c);
+        close_client(c);
         return ESP_ERR_INVALID_SIZE;
     }
     int status = esp_http_client_get_status_code(c);
@@ -138,15 +177,15 @@ static esp_err_t http_req(esp_http_client_method_t method, const char *url,
         if (out_etag) strlcpy(out_etag, ctx.etag, 80);
         if (status >= 200 && status < 300 && ctx.body_len > 0) {
             ESP_LOGD(TAG, "HTTP %d", status);
-            esp_http_client_cleanup(c);
+            close_client(c);
             return ESP_OK;
         }
         ESP_LOGE(TAG, "HTTP %d", status);
-        esp_http_client_cleanup(c);
+        close_client(c);
         return ESP_ERR_INVALID_RESPONSE;      /* 业务错误码已在响应体里, 由调用方解析 */
     }
     ESP_LOGE(TAG, "HTTP err %s", esp_err_to_name(err));
-    esp_http_client_cleanup(c);
+    close_client(c);
     return err;
 }
 
@@ -215,11 +254,14 @@ static esp_err_t file_md5(const char *path, char out[33])
         return ESP_ERR_NO_MEM;
     }
     size_t n;
-    while ((n = fread(buf, 1, 8 * 1024, f)) > 0) {
+    while (!paused && (n = fread(buf, 1, 8 * 1024, f)) > 0) {
         esp_rom_md5_update(&md, buf, (uint32_t)n);
     }
+    bool read_failed = ferror(f);
     free(buf);
     fclose(f);
+    if (paused) return ESP_ERR_INVALID_STATE;
+    if (read_failed) return ESP_FAIL;
     unsigned char d[16];
     esp_rom_md5_final(d, &md);
     md5_hex(d, out);
@@ -367,6 +409,18 @@ static esp_err_t put_presigned_stream(const char *url, FILE *f, size_t len,
                                       const char *content_type, const char *file_md5, long duration,
                                       char *etag_out, size_t etag_cap);
 
+/* Only numerical diagnostics: never log signed URLs, headers or response bodies. */
+static void log_upload_network(void)
+{
+    wifi_ap_record_t ap;
+    esp_err_t err = esp_wifi_sta_get_ap_info(&ap);
+    ESP_LOGI(TAG, "上传网络 connected=%d rssi=%d channel=%u heap=%u largest=%u",
+             err == ESP_OK, err == ESP_OK ? ap.rssi : 0,
+             err == ESP_OK ? (unsigned)ap.primary : 0,
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+}
+
 /** 单次 PUT 尝试 (8KB 边读边发, 带进度日志) */
 static esp_err_t put_once(const char *url, FILE *f, size_t len,
                            const char *content_type, const char *file_md5, long duration,
@@ -378,12 +432,13 @@ static esp_err_t put_once(const char *url, FILE *f, size_t len,
         .method = HTTP_METHOD_PUT,
         .event_handler = http_evt,
         .user_data = &ctx,
-        .timeout_ms = 120000,
+        .timeout_ms = 30000,
         .cert_pem = AINOTE_SERVER_CERT_PEM,   /* 同一私有部署域, 链校验 */
         .skip_cert_common_name_check = true,
         .buffer_size = 4096,      /* S3 预签名 URL 请求行近千字符, 默认 1024 会截断 */
         .buffer_size_tx = 4096,
     };
+    if (paused) return ESP_ERR_INVALID_STATE;
     esp_http_client_handle_t c = esp_http_client_init(&cfg);
     ESP_RETURN_ON_FALSE(c != NULL, ESP_FAIL, TAG, "init");
 
@@ -396,47 +451,80 @@ static esp_err_t put_once(const char *url, FILE *f, size_t len,
 
     char *chunk = malloc(8 * 1024);
     if (chunk == NULL) {
-        esp_http_client_cleanup(c);
+        close_client(c);
         ESP_LOGE(TAG, "上传缓冲分配失败(8KB), 空闲堆不足");
         return ESP_ERR_NO_MEM;
     }
 
+    const int64_t started = now_ms();
+    int64_t last_progress = started, sd_ms = 0, send_ms = 0;
+    size_t done = 0, last_bytes = 0;
+    const char *stage = "connect";
+    log_upload_network();
+    ESP_LOGI(TAG, "S3 PUT 开始 bytes=%u connect_timeout_ms=30000 io_timeout_ms=120000", (unsigned)len);
     esp_err_t err = esp_http_client_open(c, len);
+    int write_result = 0;
     if (err == ESP_OK) {
-        size_t remain = len, done = 0, last_log = 0;
-        while (remain > 0) {
-            size_t want = (remain > 8 * 1024) ? 8 * 1024 : remain;
+        esp_http_client_set_timeout_ms(c, 120000);
+        ESP_LOGI(TAG, "S3 PUT 已连接，开始发送，连接耗时=%lldms",
+                 (long long)(now_ms() - started));
+        stage = "read_sd";
+        while (done < len && !paused) {
+            size_t want = len - done > 8192 ? 8192 : len - done;
+            int64_t before = now_ms();
             size_t got = fread(chunk, 1, want, f);
-            if (got == 0) {
+            sd_ms += now_ms() - before;
+            if (!got) {
                 err = ESP_FAIL;
                 break;
             }
+            stage = "send";
             size_t off = 0;
             while (off < got) {
-                int w = esp_http_client_write(c, chunk + off, got - off);
-                if (w <= 0) { err = ESP_FAIL; break; }
-                off += w;
+                before = now_ms();
+                write_result = esp_http_client_write(c, chunk + off, got - off);
+                send_ms += now_ms() - before;
+                if (write_result <= 0) {
+                    err = ESP_ERR_HTTP_WRITE_DATA;
+                    break;
+                }
+                off += write_result;
+                done += write_result;
             }
             if (err != ESP_OK) break;
-            remain -= got;
-            done += got;
-            if (done - last_log >= 256 * 1024 || remain == 0) {
-                ESP_LOGI(TAG, "S3 已传 %u/%u KB", (unsigned)(done / 1024), (unsigned)(len / 1024));
-                last_log = done;
+            int64_t current = now_ms();
+            if (current - last_progress >= 10000 || done == len) {
+                ESP_LOGI(TAG, "S3 发送进度 %u/%u bytes，区间速度=%u B/s，SD=%lldms send=%lldms",
+                         (unsigned)done, (unsigned)len,
+                         (unsigned)((done - last_bytes) * 1000ULL / (current - last_progress + 1)),
+                         (long long)sd_ms, (long long)send_ms);
+                log_upload_network();
+                last_progress = current;
+                last_bytes = done;
             }
+            stage = "read_sd";
         }
+        if (paused) err = ESP_ERR_INVALID_STATE;
         if (err == ESP_OK) {
-            esp_http_client_fetch_headers(c);
-            char tmp[256];
-            while (esp_http_client_read(c, tmp, sizeof(tmp)) > 0) { /* 排空响应 */ }
+            stage = "response_headers";
+            ESP_LOGI(TAG, "S3 数据发送结束，等待响应");
+            if (esp_http_client_fetch_headers(c) < 0) err = ESP_ERR_HTTP_FETCH_HEADER;
         }
     }
     free(chunk);
     int status = esp_http_client_get_status_code(c);
-    esp_http_client_cleanup(c);
-
-    ESP_RETURN_ON_FALSE(err == ESP_OK && status >= 200 && status < 300,
-                        ESP_ERR_INVALID_RESPONSE, TAG, "S3 PUT 失败 status=%d", status);
+    if (err == ESP_OK && (status < 200 || status >= 300)) err = ESP_ERR_INVALID_RESPONSE;
+    if (err != ESP_OK) {
+        int tls_code = 0, tls_flags = 0;
+        esp_err_t tls_err = esp_http_client_get_and_clear_last_tls_error(c, &tls_code, &tls_flags);
+        ESP_LOGE(TAG, "S3 PUT 失败 stage=%s sent=%u/%u elapsed=%lldms err=%s status=%d write_ret=%d socket_errno=%d tls_err=%d tls_code=%d tls_flags=%d",
+                 stage, (unsigned)done, (unsigned)len, (long long)(now_ms() - started),
+                 esp_err_to_name(err), status, write_result, esp_http_client_get_errno(c),
+                 (int)tls_err, tls_code, tls_flags);
+        log_upload_network();
+    }
+    close_client(c);
+    if (err != ESP_OK) return err;
     strlcpy(etag_out, ctx.etag, etag_cap);
 #if !AINOTE_ETAG_KEEP_QUOTES
     /* 去掉首尾引号 */
@@ -458,11 +546,12 @@ static esp_err_t put_presigned_stream(const char *url, FILE *f, size_t len,
 {
     long start = ftell(f);
     esp_err_t ret = ESP_FAIL;
-    for (int attempt = 1; attempt <= 3; attempt++) {
+    for (int attempt = 1; attempt <= 3 && !paused; attempt++) {
         if (attempt > 1) {
             ESP_LOGW(TAG, "PUT 第 %d/3 次尝试(等 2s 重传)", attempt);
             vTaskDelay(pdMS_TO_TICKS(2000));
         }
+        if (paused) return ESP_ERR_INVALID_STATE;
         if (start < 0 || fseek(f, start, SEEK_SET) != 0) return ESP_FAIL;
         ret = put_once(url, f, len, content_type, file_md5, duration, etag_out, etag_cap);
         if (ret == ESP_OK) {
@@ -476,6 +565,8 @@ static esp_err_t put_presigned_stream(const char *url, FILE *f, size_t len,
 
 void ainote_set_cfg(const ainote_cfg_t *cfg)
 {
+    if (!socket_lock) socket_lock = xSemaphoreCreateMutex();
+    configASSERT(socket_lock);
     /* IDF DEBUG/VERBOSE 将请求头写入串口，包括 Authorization。 */
     esp_log_level_set("HTTP_CLIENT", ESP_LOG_NONE);
     esp_log_level_set("HTTP_HEADER", ESP_LOG_NONE);
@@ -610,6 +701,7 @@ esp_err_t ainote_upload_recording(const char *wav_path, uint32_t duration_s, ain
         snprintf(url, sizeof(url), "%s/ai-note-data%s", s_cfg.base_url, AINOTE_PATH_MP_BATCH_URLS);
         const char *hdrs2[] = { "Authorization", auth, NULL };
         for (int part = 1; ret == ESP_OK && part <= total; part++) {
+            if (paused) { ret = ESP_ERR_INVALID_STATE; break; }
             snprintf(body, sizeof(body),
                      "{\"nid\":\"%s\",\"uploadId\":\"%s\",\"fileName\":\"%s\","
                      "\"partRange\":\"%d-%d\",\"totalChunks\":%d}",
