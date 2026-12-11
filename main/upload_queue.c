@@ -27,6 +27,8 @@ static const char *TAG = "upload_queue";
 static TaskHandle_t worker;
 static atomic_bool busy;
 static atomic_bool paused, manual_run, setup_active;
+static atomic_bool report_requested;
+static bool report_details;
 
 void upload_queue_pause(void)
 {
@@ -39,7 +41,15 @@ void upload_queue_pause(void)
 
 void upload_queue_play(void)
 {
-    if (setup_active) return;
+    if (setup_active) {
+        ESP_LOGW(TAG, "请先按 MODE 退出配置热点，再按 PLAY 上传");
+        return;
+    }
+    if (!worker) {
+        ESP_LOGE(TAG, "上传任务未运行，请检查 SD 卡和启动日志");
+        return;
+    }
+    report_requested = true;
     paused = false;
     manual_run = true;
     ainote_pause(false);
@@ -107,7 +117,10 @@ bool upload_queue_add(const char *wav, time_t recorded_at, uint32_t seconds)
 static void process_job(const char *wav, const char *path)
 {
     FILE *f = fopen(path, "rb+");
-    if (!f) return;
+    if (!f) {
+        ESP_LOGW(TAG, "无法打开待传任务 errno=%d", errno);
+        return;
+    }
     job_t job, next;
     long offset = 0;
     while (fread(&next, sizeof(next), 1, f) == 1) {
@@ -119,10 +132,17 @@ static void process_job(const char *wav, const char *path)
         job = next;
         offset += sizeof(job);
     }
-    if (!offset || ferror(f) || (job.destination && job.destination != destination()) || fseek(f, offset, SEEK_SET)) {
+    if (!offset || ferror(f) || fseek(f, offset, SEEK_SET)) {
+        ESP_LOGW(TAG, "待传任务无法读取有效进度");
         fclose(f);
         return;
     }
+    if (job.destination && job.destination != destination()) {
+        if (report_details) ESP_LOGW(TAG, "任务 %s 的服务地址、AK、用户类型或归属账号与当前配置不匹配，已跳过", wav);
+        fclose(f);
+        return;
+    }
+    if (report_details) ESP_LOGI(TAG, "待传文件 %s stage=%u", wav, (unsigned)job.stage);
 
     if (!job.destination && upload_queue_enabled()) {
         job.destination = destination();
@@ -135,6 +155,7 @@ static void process_job(const char *wav, const char *path)
     while (job.stage < DONE && upload_queue_enabled() && wifi_sta_connected()) {
         esp_err_t err;
         long status = 0;
+        if (job.stage != POLL || report_details) ESP_LOGI(TAG, "开始%s: %s", stage_name[job.stage], wav);
         switch (job.stage) {
         case CREATE: err = ainote_create_recording(job.recorded_at, &job.session); break;
         case UPLOAD: err = ainote_upload_recording(wav, job.seconds, &job.session); break;
@@ -172,16 +193,28 @@ static void process_job(const char *wav, const char *path)
 
 static void upload_task(void *arg)
 {
+    int previous_wait = -1;
     for (;;) {
+        report_details = atomic_exchange(&report_requested, false);
+        int wait = setup_active ? 1 : paused ? 2 : !credentials_ready() ? 3 :
+                   !upload_queue_enabled() ? 4 : !wifi_sta_connected() ? 5 : 0;
+        if (wait && (report_details || wait != previous_wait)) {
+            const char *reasons[] = { "", "配置热点开启中", "已按 SET 暂停",
+                "服务地址、AK/SK 或归属账号尚未填全", "自动上传关闭，等待 PLAY", "Wi-Fi 尚未获得连接，联网后继续" };
+            ESP_LOGW(TAG, "等待上传：%s", reasons[wait]);
+        }
         DIR *dir = upload_queue_enabled() && wifi_sta_connected() ? opendir("/sdcard") : NULL;
         if (dir) {
             struct dirent *entry;
             bool pending = false;
+            unsigned jobs = 0, recordings = 0;
             while (upload_queue_enabled() && (entry = readdir(dir)) != NULL) {
                 const char *name = entry->d_name;
                 size_t n = strlen(name);
+                if (n > 8 && strncmp(name, "rec_", 4) == 0 && strcmp(name + n - 4, ".wav") == 0) ++recordings;
                 if (n < 12 || n > 63 || strncmp(name, "rec_", 4) || strcmp(name + n - 8, ".wav.job")) continue;
                 pending = true;
+                ++jobs;
                 char wav[80], path[80];
                 snprintf(path, sizeof(path), "/sdcard/%.*s", (int)n, name);
                 snprintf(wav, sizeof(wav), "/sdcard/%.*s", (int)n - 4, name);
@@ -190,15 +223,24 @@ static void upload_task(void *arg)
                 busy = false;
             }
             closedir(dir);
+            if (report_details) {
+                ESP_LOGI(TAG, "扫描完成：发现 %u 个待传任务", jobs);
+                if (!jobs) ESP_LOGW(TAG, "没有可处理的 .wav.job 任务，扫描期间发现 %u 个 WAV；单独的历史 WAV 不会自动导入", recordings);
+            }
             if (!pending) manual_run = false;
         }
+        if (!dir && !wait && (report_details || previous_wait != 6)) {
+            ESP_LOGW(TAG, "无法打开 SD 卡目录 errno=%d", errno);
+            previous_wait = 6;
+        }
+        if (dir || wait) previous_wait = wait;
         ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(10000));
     }
 }
 
 bool upload_queue_start(void)
 {
-    return xTaskCreate(upload_task, "upload", 48 * 1024, NULL, 3, &worker) == pdPASS;
+    return xTaskCreate(upload_task, "upload", 36 * 1024, NULL, 3, &worker) == pdPASS;
 }
 
 bool upload_queue_busy(void) { return busy; }

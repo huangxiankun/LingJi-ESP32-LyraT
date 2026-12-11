@@ -21,6 +21,7 @@
 #include "esp_timer.h"
 #include "esp_heap_caps.h"
 #include "esp_wifi.h"
+#include "esp_netif.h"
 #include "esp_http_client.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -253,15 +254,23 @@ static esp_err_t file_md5(const char *path, char out[33])
         ESP_LOGE(TAG, "MD5 缓冲分配失败(8KB), 空闲堆不足");
         return ESP_ERR_NO_MEM;
     }
-    size_t n;
+    size_t n, bytes = 0;
+    int64_t report_at = now_ms();
+    ESP_LOGI(TAG, "开始校验录音文件 MD5");
     while (!paused && (n = fread(buf, 1, 8 * 1024, f)) > 0) {
         esp_rom_md5_update(&md, buf, (uint32_t)n);
+        bytes += n;
+        if (now_ms() - report_at >= 5000) {
+            ESP_LOGI(TAG, "文件校验进度 %u KiB", (unsigned)(bytes / 1024));
+            report_at = now_ms();
+        }
     }
     bool read_failed = ferror(f);
     free(buf);
     fclose(f);
     if (paused) return ESP_ERR_INVALID_STATE;
     if (read_failed) return ESP_FAIL;
+    ESP_LOGI(TAG, "录音文件校验完成");
     unsigned char d[16];
     esp_rom_md5_final(d, &md);
     md5_hex(d, out);
@@ -419,6 +428,50 @@ static void log_upload_network(void)
              err == ESP_OK ? (unsigned)ap.primary : 0,
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    wifi_mode_t mode = WIFI_MODE_NULL;
+    wifi_ps_type_t ps = WIFI_PS_NONE;
+    wifi_phy_mode_t phy;
+    wifi_bandwidth_t bandwidth;
+    int8_t power = 0;
+    esp_err_t mode_err = esp_wifi_get_mode(&mode);
+    esp_err_t ps_err = esp_wifi_get_ps(&ps);
+    esp_err_t phy_err = esp_wifi_sta_get_negotiated_phymode(&phy);
+    esp_err_t bw_err = esp_wifi_get_bandwidth(WIFI_IF_STA, &bandwidth);
+    esp_err_t power_err = esp_wifi_get_max_tx_power(&power);
+    const char *phy_name = "unknown";
+    if (phy_err == ESP_OK) {
+        switch (phy) {
+        case WIFI_PHY_MODE_11B: phy_name = "11b"; break;
+        case WIFI_PHY_MODE_11G: phy_name = "11g"; break;
+        case WIFI_PHY_MODE_HT20: phy_name = "11n-20MHz"; break;
+        case WIFI_PHY_MODE_HT40: phy_name = "11n-40MHz"; break;
+        default: break;
+        }
+    }
+    ESP_LOGI(TAG, "上传链路 mode=%d power_save=%d phy=%s bandwidth=%d tx_power_qdbm=%d min_heap=%u stack_free=%u",
+             mode_err == ESP_OK ? (int)mode : -1,
+             ps_err == ESP_OK ? (int)ps : -1, phy_name,
+             bw_err == ESP_OK ? (int)bandwidth : -1,
+             power_err == ESP_OK ? (int)power : -1,
+             (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned)uxTaskGetStackHighWaterMark(NULL));
+}
+
+static void log_upload_route(esp_http_client_handle_t client)
+{
+    struct sockaddr_in peer;
+    socklen_t size = sizeof(peer);
+    if (getpeername(esp_http_client_get_socket(client), (struct sockaddr *)&peer, &size) != 0 ||
+        peer.sin_family != AF_INET) return;
+    esp_netif_ip_info_t local;
+    esp_netif_t *sta = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+    if (!sta || esp_netif_get_ip_info(sta, &local) != ESP_OK) return;
+    uint32_t ip = ntohl(peer.sin_addr.s_addr);
+    bool same_subnet = (peer.sin_addr.s_addr & local.netmask.addr) == (local.ip.addr & local.netmask.addr);
+    bool private_ip = (ip >> 24) == 10 || (ip >> 20) == 0xac1 || (ip >> 16) == 0xc0a8;
+    ESP_LOGI(TAG, "上传目标 route=%s port=%u",
+             same_subnet ? "same_subnet" : private_ip ? "private_routed" : "public_or_other",
+             (unsigned)ntohs(peer.sin_port));
 }
 
 /** 单次 PUT 尝试 (8KB 边读边发, 带进度日志) */
@@ -466,6 +519,7 @@ static esp_err_t put_once(const char *url, FILE *f, size_t len,
     int write_result = 0;
     if (err == ESP_OK) {
         esp_http_client_set_timeout_ms(c, 120000);
+        log_upload_route(c);
         ESP_LOGI(TAG, "S3 PUT 已连接，开始发送，连接耗时=%lldms",
                  (long long)(now_ms() - started));
         stage = "read_sd";
